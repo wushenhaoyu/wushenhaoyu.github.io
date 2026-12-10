@@ -1,0 +1,44 @@
+:root {
+  --theme: #fafcfb;
+  --entry: #ffffff;
+  --primary: #243a36;
+  --secondary: #64756f;
+  --content: #35433f;
+  --border: #e1ebe6;
+  --code-bg: #eff4f1;
+  --main-width: 780px;
+  --nav-width: 1020px;
+}
+.dark {
+  --theme: #18211f;
+  --entry: #202c28;
+  --primary: #e1eee7;
+  --secondary: #a1b5ac;
+  --content: #d1ded6;
+  --border: #34493f;
+  --code-bg: #24342d;
+}
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; }
+.logo a { font-size: 21px; letter-spacing: .03em; }
+.nav { border-bottom: 1px solid var(--border); }
+.first-entry.home-info { min-height: 260px; padding: 32px 0; border-bottom: 1px solid var(--border); }
+.home-info .entry-header h1 { font-size: clamp(27px, 4vw, 37px); line-height: 1.6; font-weight: 650; }
+.home-info .entry-content { font-size: 17px; line-height: 2; max-width: 650px; }
+.post-entry { padding: 26px; border-radius: 12px; box-shadow: none; }
+.entry-header h2 { font-size: 22px; line-height: 1.6; }
+.entry-content { font-size: 15px; line-height: 1.9; }
+.post-content { font-size: 17px; line-height: 1.95; }
+.post-content a { color: #247563; }
+.dark .post-content a { color: #85c7ae; }
+.post-content h2 { margin-top: 42px; font-size: 25px; }
+.post-content pre { line-height: 1.65; }
+.post-content blockquote { border-inline-start-color: #6aa48b; }
+.post-description { line-height: 1.85; }
+.post-meta, .entry-footer { font-size: 14px; }
+.footer { font-size: 14px; }
+@media (max-width: 600px) {
+ .logo a { font-size: 18px; }
+ #menu { gap: 14px; }
+ .post-entry { padding: 20px; }
+ .first-entry.home-info { min-height: 220px; }
+}

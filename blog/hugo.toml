@@ -1,0 +1,67 @@
+baseURL = 'https://wushenhaoyu.github.io/'
+locale = 'zh-CN'
+defaultContentLanguage = 'zh'
+title = '浩宇的 Infra 笔记'
+theme = 'PaperMod'
+hasCJKLanguage = true
+enableRobotsTXT = true
+timeZone = 'Asia/Shanghai'
+
+[pagination]
+pagerSize = 8
+
+[outputs]
+home = ['HTML', 'RSS', 'JSON']
+
+[params]
+author = '王浩宇'
+description = '把模型、算子与系统之间的联系，一点点弄清楚。'
+defaultTheme = 'light'
+disableThemeToggle = false
+ShowReadingTime = true
+ShowCodeCopyButtons = true
+ShowBreadCrumbs = true
+ShowPostNavLinks = true
+ShowToc = true
+TocOpen = true
+mainSections = ['posts']
+DateFormat = '2006 年 1 月 2 日'
+
+[params.homeInfoParams]
+Title = '在模型与系统之间，慢慢探索。'
+Content = '这里记录我在 AI Infra 方向的学习与实践。从 CUDA 与 Attention，到 vLLM、SGLang 和编译器，把问题拆开，用代码和实验重新连接。'
+
+[[params.socialIcons]]
+name = 'github'
+url = 'https://github.com/wushenhaoyu'
+
+[[menu.main]]
+name = '文章'
+url = '/posts/'
+weight = 1
+[[menu.main]]
+name = '专题'
+url = '/topics/'
+weight = 2
+[[menu.main]]
+name = '搜索'
+url = '/search/'
+weight = 3
+[[menu.main]]
+name = '关于'
+url = '/about/'
+weight = 4
+
+[markup.highlight]
+noClasses = false
+lineNos = false
+
+[markup.goldmark.renderer]
+unsafe = false
+
+[params.assets]
+favicon = '/favicon.svg'
+favicon16x16 = '/favicon.svg'
+favicon32x32 = '/favicon.svg'
+apple_touch_icon = '/favicon.svg'
+safari_pinned_tab = '/favicon.svg'

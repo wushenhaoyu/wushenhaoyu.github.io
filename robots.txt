@@ -1,0 +1,3 @@
+User-agent: *
+Disallow:
+Sitemap: https://wushenhaoyu.github.io/sitemap.xml
