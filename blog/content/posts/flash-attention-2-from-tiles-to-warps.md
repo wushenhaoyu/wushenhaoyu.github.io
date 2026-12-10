@@ -71,23 +71,34 @@ KV 内循环 → 每个 block 遍历自己这块 Q 所需的 K/V
 
 **内循环沿 K/V 的 token 维度 `Nk` 展开**，每次取 `BK` 行 K 和同样位置的 `BK` 行 V：
 
-```text
-第 0 轮：K[0:BK, :]       和 V[0:BK, :]
-第 1 轮：K[BK:2*BK, :]    和 V[BK:2*BK, :]
-第 2 轮：K[2*BK:3*BK, :]  和 V[2*BK:3*BK, :]
-……
+```python
+# 算法伪代码：当前 block 的 Q 块在整个循环中保持不变。
+Q_block = Q[q_begin:q_begin + BQ, :]       # [BQ, D]
+m = full((BQ,), -inf)                     # 每行的运行最大值
+l = zeros((BQ,))                         # 每行的累计指数和
+acc = zeros((BQ, D))                     # 未归一化的输出累加器
+
+for k_begin in range(0, Nk, BK):
+    K_block = K[k_begin:k_begin + BK, :]  # [BK, D]，末块可能不足 BK
+    V_block = V[k_begin:k_begin + BK, :]
+
+    scores = (Q_block @ K_block.T) * scale
+    scores = apply_mask(scores, q_begin, k_begin)  # 如 causal mask
+
+    # 逐行更新在线 Softmax，不能对每个 KV 块独立归一化。
+    m_new = maximum(m, rowmax(scores))
+    alpha, P_block = stable_exp_weights(scores, m, m_new)
+    # alpha = exp(m - m_new), P_block = exp(scores - m_new[:, None])
+    # stable_exp_weights 额外处理整行被 mask 的情况，避免 -inf - (-inf)。
+    l = alpha * l + rowsum(P_block)
+    acc = alpha[:, None] * acc + P_block @ V_block
+    m = m_new
+
+# 所有可见 K/V 处理完后，再逐行归一化。
+O_block = acc / l[:, None]
 ```
 
-Q 块在这个循环中不变。
-
-```text
-当前 block 的 Q 块
-  与第 0 块 K 计算分数，结合第 0 块 V 更新输出累加器
-  与第 1 块 K 计算分数，结合第 1 块 V 继续更新
-  ……
-  处理完可见 KV 后，得到这块 Q 对应的输出
-```
-
+这里假设每个有效 Q 至少有一个可见 K；实际 Kernel 还需处理 padding、越界和特殊 mask，并可跳过整块不可见的 K/V。
 在这条普通前向路径中，不是每个 K/V 块都对应一个新的 CUDA block。**Q 方向是 block 之间的并行，KV 方向是每个 block 内部的循环。** Split-KV 是另一种分工，本文先不展开。
 
 causal Attention 可以跳过整块都不可见的 K/V；当 tile 中只有部分位置可见时，通过 mask 排除未来位置。
