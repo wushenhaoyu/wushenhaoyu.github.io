@@ -1,6 +1,19 @@
 {{ define "main" }}
+<section class="notebook-hero" aria-labelledby="notebook-title">
+  <div class="hero-copy">
+    <p class="hero-kicker">INFRA NOTES / 浩宇的研究手记</p>
+    <h1 id="notebook-title">把复杂的系统，<br>拆成能理解的细节。</h1>
+    <p>从一个算子到一套推理引擎，记录问题、源码与实验。学过的东西，给未来的自己留一份。</p>
+    <div class="hero-links"><a href="/categories/">按方向阅读</a><a href="/about/">关于这本手记</a></div>
+  </div>
+  <svg class="hero-circuit" viewBox="0 0 200 240" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="1.2"><rect x="44" y="62" width="104" height="104" rx="14"/><rect x="64" y="82" width="64" height="64" rx="6"/><path d="M76 62V24H16M96 62V4M116 62V34H176M148 94H190M148 114H180V214M148 134H170M116 166V224M96 166V196H16M76 166V184H32M44 94H10M44 114H24V146"/><circle cx="16" cy="24" r="4"/><circle cx="176" cy="34" r="4"/><circle cx="180" cy="218" r="4"/><circle cx="16" cy="196" r="4"/></g><g fill="currentColor"><rect x="76" y="94" width="12" height="12" rx="2"/><rect x="103" y="94" width="12" height="12" rx="2"/><rect x="76" y="121" width="12" height="12" rx="2"/><rect x="103" y="121" width="12" height="12" rx="2"/></g></svg>
+</section>
+<section aria-labelledby="recent-notes">
+<div class="notebook-section-heading"><h2 id="recent-notes">最近的笔记</h2><a href="/archives/">查看归档</a></div>
 {{ $paginator := partial "helper/paginator.html" . }}
-<section class="article-list">{{ range $paginator.Pages }}{{ partial "article-list/default" . }}{{ else }}<article class="category-explainer"><h2>笔记，慢慢积累。</h2><p>目前还没有发布文章，可以先从分类目录了解各个学习方向。</p><a href="/categories/">浏览分类</a></article>{{ end }}</section>
-{{ partial "pagination.html" . }}{{ partial "footer/footer" . }}
+<div class="article-list">{{ range $paginator.Pages }}{{ partial "article-list/default" . }}{{ else }}<div class="empty-notebook"><span class="empty-symbol" aria-hidden="true">{{ partial "helper/icon" "archives" }}</span><h3>留一页空白，给下一个问题。</h3><p>目前还没有发布文章。这里将陆续整理模型、算子与系统的学习记录；六个方向的分类入口已经准备好了。</p></div>{{ end }}</div>
+{{ partial "pagination.html" . }}
+</section>
+{{ partial "footer/footer" . }}
 {{ end }}
 {{ define "right-sidebar" }}{{ partial "sidebar/right.html" (dict "Context" . "Scope" "homepage") }}{{ end }}

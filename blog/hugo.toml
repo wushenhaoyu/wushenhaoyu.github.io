@@ -19,7 +19,7 @@ rssFullContent = true
 [params.sidebar]
 subtitle = 'AI Infra 博士生。学一点，记一点，给未来的自己留个查找的地方。'
 emoji = '🌿'
-avatar = 'img/avatar.png'
+avatar = 'img/avatar.svg'
 
 [params.footer]
 since = 2026
