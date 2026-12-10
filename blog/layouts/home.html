@@ -1,8 +1,4 @@
 {{ define "main" }}
-<section class="home-introduction" aria-label="自我介绍与建站初衷">{{ .Content }}</section>
-<h2 class="section-title latest-notes">按方向阅读</h2>
-{{ partial "category-cards.html" . }}
-<h2 class="section-title latest-notes">最近更新</h2>
 {{ $paginator := partial "helper/paginator.html" . }}
 <section class="article-list">{{ range $paginator.Pages }}{{ partial "article-list/default" . }}{{ end }}</section>
 {{ partial "pagination.html" . }}{{ partial "footer/footer" . }}

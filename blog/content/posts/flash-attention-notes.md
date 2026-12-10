@@ -3,6 +3,7 @@ title = 'FlashAttention：一个 Q 块如何遍历 KV'
 date = '2026-12-10T08:00:00+08:00'
 description = '一份学习示例：从分块和循环出发，重新串起 Attention 的计算过程。'
 categories = ['models-attention']
+image = '/covers/attention.svg'
 tags = ['FlashAttention', 'CUDA', '学习笔记']
 +++
 

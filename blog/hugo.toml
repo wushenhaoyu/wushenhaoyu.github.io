@@ -17,7 +17,7 @@ favicon = '/favicon.svg'
 rssFullContent = true
 
 [params.sidebar]
-subtitle = '在模型与系统之间，慢慢探索。记录 AI Infra、CUDA 与推理引擎的学习实践。'
+subtitle = 'AI Infra 博士生。学一点，记一点，给未来的自己留个查找的地方。'
 emoji = '🌿'
 avatar = 'img/avatar.png'
 
@@ -48,7 +48,7 @@ published = '2006 年 1 月 2 日'
 lastUpdated = '2006 年 1 月 2 日'
 
 [params.widgets]
-homepage = [ { type = 'search' }, { type = 'study-categories' }, { type = 'tag-cloud', params = { limit = 12 } } ]
+homepage = [ { type = 'search' }, { type = 'archives', params = { limit = 5 } }, { type = 'study-categories' } ]
 page = [ { type = 'toc' } ]
 
 [[menu.main]]
@@ -64,8 +64,8 @@ weight = 2
 [menu.main.params]
 icon = 'archives'
 [[menu.main]]
-name = '全部文章'
-url = '/posts/'
+name = '归档'
+url = '/archives/'
 weight = 3
 [menu.main.params]
 icon = 'tag'
