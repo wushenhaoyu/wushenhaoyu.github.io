@@ -1,0 +1,6 @@
+{{ define "main" }}
+<section class="category-intro"><h1>{{ .Title }}</h1><p>{{ .Description }}</p></section>
+{{ partial "category-cards.html" . }}
+<section class="category-explainer"><h2>分类放主线，标签记细节</h2><p>每篇文章选一个最主要的方向，再用 CUDA、KV Cache、vLLM 等标签连接交叉知识。尚未有文章的分类会保留入口，逐步积累。</p><a href="/posts/">浏览全部文章</a></section>
+{{ partial "footer/footer" . }}
+{{ end }}

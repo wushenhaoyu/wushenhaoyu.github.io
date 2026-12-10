@@ -1,0 +1,38 @@
+[
+  {
+    "slug": "models-attention",
+    "title": "模型与 Attention",
+    "description": "模型结构、注意力机制、MLA、MoE，以及数学原理。",
+    "subtitle": "概念与算法"
+  },
+  {
+    "slug": "gpu-kernels",
+    "title": "GPU 算子",
+    "description": "CUDA、CuTe、Triton、矩阵乘与算子实现。",
+    "subtitle": "实现与硬件"
+  },
+  {
+    "slug": "inference-engines",
+    "title": "推理引擎",
+    "description": "vLLM、SGLang、请求调度、KV Cache 与服务流程。",
+    "subtitle": "系统与源码"
+  },
+  {
+    "slug": "distributed",
+    "title": "分布式并行",
+    "description": "TP、PP、DP、CP、EP，以及通信和计算协作。",
+    "subtitle": "多卡与通信"
+  },
+  {
+    "slug": "compilers",
+    "title": "编译优化",
+    "description": "torch.compile、FX、Inductor、图融合与代码生成。",
+    "subtitle": "编译与图优化"
+  },
+  {
+    "slug": "performance",
+    "title": "性能分析",
+    "description": "Profiling、性能指标、基准测试与瓶颈定位。",
+    "subtitle": "测量与实验"
+  }
+]

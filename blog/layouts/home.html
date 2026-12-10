@@ -1,0 +1,9 @@
+{{ define "main" }}
+<section class="category-intro"><h1>按方向，慢慢积累。</h1><p>把模型、算子与系统之间的联系，一点点弄清楚。</p></section>
+{{ partial "category-cards.html" . }}
+<h2 class="section-title latest-notes">最近更新</h2>
+{{ $paginator := partial "helper/paginator.html" . }}
+<section class="article-list">{{ range $paginator.Pages }}{{ partial "article-list/default" . }}{{ end }}</section>
+{{ partial "pagination.html" . }}{{ partial "footer/footer" . }}
+{{ end }}
+{{ define "right-sidebar" }}{{ partial "sidebar/right.html" (dict "Context" . "Scope" "homepage") }}{{ end }}

@@ -48,7 +48,7 @@ published = '2006 年 1 月 2 日'
 lastUpdated = '2006 年 1 月 2 日'
 
 [params.widgets]
-homepage = [ { type = 'search' }, { type = 'tag-cloud', params = { limit = 12 } } ]
+homepage = [ { type = 'search' }, { type = 'study-categories' }, { type = 'tag-cloud', params = { limit = 12 } } ]
 page = [ { type = 'toc' } ]
 
 [[menu.main]]
@@ -58,14 +58,14 @@ weight = 1
 [menu.main.params]
 icon = 'home'
 [[menu.main]]
-name = '文章'
-url = '/posts/'
+name = '分类'
+url = '/categories/'
 weight = 2
 [menu.main.params]
 icon = 'archives'
 [[menu.main]]
-name = '专题'
-url = '/topics/'
+name = '全部文章'
+url = '/posts/'
 weight = 3
 [menu.main.params]
 icon = 'tag'

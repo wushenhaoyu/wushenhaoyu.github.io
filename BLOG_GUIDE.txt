@@ -1,5 +1,5 @@
 博客源码：blog/content/，文章放在 blog/content/posts/。
-主题配置：blog/hugo.toml；样式：blog/assets/css/extended/custom.css。
+主题配置：blog/hugo.toml；样式：blog/assets/scss/custom.scss。
 Stack 主题固定为子模块指定的 commit，可通过 git submodule update --init 获取。
 
 当前采用 GitHub Pages 从 main 根目录发布：根目录 HTML 为生成结果。
@@ -8,3 +8,27 @@ Stack 主题固定为子模块指定的 commit，可通过 git submodule update 
 
 本地开发预览：hugo server --source blog --baseURL http://localhost:1313/
 博客没有接入评论、统计或外部账号系统。
+
+按分类写文章：每篇选一个主分类，tags 可以选多个具体技术。
+分类键（写在 categories 里）与页面名称：
+models-attention = 模型与 Attention
+gpu-kernels = GPU 算子
+inference-engines = 推理引擎
+distributed = 分布式并行
+compilers = 编译优化
+performance = 性能分析
+
+文章头部示例：
++++
+title = '我对 vLLM KV Cache 的理解'
+date = '2026-12-10T08:00:00+08:00'
+categories = ['inference-engines']
+tags = ['vLLM', 'KV Cache']
+description = '这篇文章解决的具体问题'
+draft = false
++++
+
+新建草稿：hugo new content --source blog posts/your-note.md
+默认 draft=true。发布前确认文章内容、日期与分类，再改成 draft=false。
+源码版本、硬件和实验环境写进文章；请不要把付费课件直接转载到公开博客。
+分类数据在 blog/data/blog_categories.json，分类入口与首页会据此渲染。

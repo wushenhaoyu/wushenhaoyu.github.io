@@ -1,20 +1,12 @@
 +++
 title = '学习专题'
-description = '把零散的问题，连成可以回顾的路径。'
+description = '按方向找到笔记，再用标签追踪具体技术。'
 +++
 
-## Attention 与 CUDA
+文章现在按六个方向整理，分类页会自动显示每类的文章。
 
-从矩阵形状开始，理解分块、线程分工和在线 Softmax。
+[进入分类目录](/categories/)
 
-- [FlashAttention：一个 Q 块如何遍历 KV](/posts/flash-attention-notes/)
-
-## 推理引擎
-
-围绕请求、调度、KV Cache 与模型执行，阅读 vLLM 和 SGLang。后续笔记会逐步补充。
-
-## 编译与性能优化
-
-从 FX Graph 到生成的 Kernel，对照代码理解编译器。后续笔记会逐步补充。
+分类回答‘这篇文章主要在研究哪一层’，标签回答‘具体涉及哪些技术’。例如 FlashAttention 算法笔记归入模型与 Attention；同一算法的 CUDA 实现分析可以归入 GPU 算子，两篇都可以标记 FlashAttention。
 
 [浏览全部文章](/posts/)
