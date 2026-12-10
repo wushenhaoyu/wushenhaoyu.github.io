@@ -11,6 +11,14 @@ description = '按照 Q、K、Softmax、V 的计算顺序，逐层看清 block�
 
 下文用一个 block 负责 64 行 Q、4 个 warp 各负责 16 行作示意，KV 每块 32 行，head_dim 为 64。这些数字不是 FA2 的固定参数，线程持有哪些元素还取决于实际 MMA 布局。
 
+![手绘分块示意：Q 按行分给 block 和 warp，沿 K/V 方向分块计算并更新输出](/images/flash-attention-2/hand-drawn-parallelism.jpg)
+
+这张手绘图概括了后面的计算过程。读图时注意：
+
+- 上方横放的 K 表示 **Kᵀ**；横向分块沿 KV token 方向进行。
+- 中间的小分数块经过**在线 Softmax 更新**后，才与对应的 V 块相乘。
+- 右侧的 O₁、O₂ 表示各个 KV 块带来的输出贡献。实际按 `acc ← α·acc + 本块 PV` 更新累加器，最后统一归一化得到 O，不是把独立 Softmax 的输出直接相加。
+
 ## 1. 先看 Q：外循环沿 token 方向分给不同 block
 
 单个请求的 Q 可以按逻辑维度理解为 `[Nq, Hq, D]`：
