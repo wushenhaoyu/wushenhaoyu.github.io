@@ -1,10 +1,10 @@
 :root {
-  --body-background: #f3f7f5;
+  --body-background: #f5f5fa;
   --accent-color: #28745e;
   --accent-color-darker: #1e5847;
   --body-text-color: #61736a;
-  --card-text-color-main: #263b32;
-  --card-border-radius: 14px;
+  --card-text-color-main: #283a43;
+  --card-border-radius: 10px;
   --base-font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   --article-font-family: var(--base-font-family);
   --article-line-height: 1.95;
@@ -23,7 +23,7 @@
 .article-subtitle { line-height: 1.8; }
 .article-content { line-height: 1.95; }
 .article-content pre { line-height: 1.65; }
-.site-avatar .site-logo { border-radius: 28%; }
+.site-avatar .site-logo { border-radius: 50%; }
 
 .category-intro { margin: 0 0 24px; h1 { font-size: 2.8rem; color: var(--card-text-color-main); line-height: 1.6; margin: 0 0 8px; } p { font-size: 1.6rem; line-height: 1.9; margin: 0; } }
 .category-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 30px; }
@@ -37,3 +37,31 @@
 
 .article-list .article-image img { width: 100%; height: 230px; object-fit: cover; }
 @media (max-width: 600px) { .article-list .article-image img { height: 180px; } }
+
+/* Reference-inspired Stack layout: profile / article stream / discovery. */
+:root { --section-separation: 32px; --card-text-color-secondary: #73777e; --body-text-color: #72767d; }
+:root[data-scheme='dark'] { --card-text-color-secondary: #b3beb7; --body-text-color: #b3beb7; }
+.site-name { font-size: 1.8rem; font-weight: 650; }
+.site-description { font-size: 1.5rem; line-height: 1.9; }
+.article-list article { overflow: hidden; box-shadow: 0 3px 10px rgba(38, 46, 56, .055); }
+.article-list .article-title { font-size: 2.5rem; }
+.article-list .article-subtitle { font-size: 1.7rem; line-height: 1.85; }
+.article-list .article-image img { height: auto; aspect-ratio: 3.4 / 1; object-fit: cover; }
+.article-list .article-details { gap: 14px; padding: 28px; }
+.widget .widget-title { font-size: 1.6rem; }
+.widget.tagCloud .tagCloud-tags { gap: 8px; }
+.widget.tagCloud .tagCloud-tags a { font-size: 1.4rem; padding: 9px 13px; border-radius: 5px; box-shadow: 0 2px 6px rgba(38, 46, 56, .05); }
+.category-badge-count { margin-left: 6px; color: var(--card-text-color-secondary); font-size: 1.3rem; }
+.blog-statistics { display: flex; gap: 24px; padding: 20px; border-radius: 10px; background: var(--card-background); box-shadow: var(--shadow-l1); }
+.blog-statistics div { display: flex; flex-direction: column; gap: 8px; }
+.blog-statistics strong { color: var(--card-text-color-main); font-size: 2.1rem; }
+.blog-statistics span { font-size: 1.4rem; color: var(--card-text-color-secondary); }
+@media (min-width: 1024px) {
+ .container.extended { max-width: 1440px; --left-sidebar-max-width: 190px; --right-sidebar-max-width: 290px; }
+ .left-sidebar { --sidebar-avatar-size: 100px; }
+}
+@media (max-width: 767px) {
+ .article-list .article-image img { aspect-ratio: 2.4 / 1; }
+ .article-list .article-title { font-size: 2.2rem; }
+ .article-list .article-details { padding: 22px; }
+}

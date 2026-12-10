@@ -48,7 +48,7 @@ published = '2006 年 1 月 2 日'
 lastUpdated = '2006 年 1 月 2 日'
 
 [params.widgets]
-homepage = [ { type = 'search' }, { type = 'archives', params = { limit = 5 } }, { type = 'study-categories' } ]
+homepage = [ { type = 'search' }, { type = 'archives', params = { limit = 5 } }, { type = 'study-categories' }, { type = 'blog-statistics' } ]
 page = [ { type = 'toc' } ]
 
 [[menu.main]]

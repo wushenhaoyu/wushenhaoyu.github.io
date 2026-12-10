@@ -1,0 +1,2 @@
+{{ $posts := where .Context.Site.RegularPages "Section" "posts" }}
+<section class="widget"><div class="widget-icon">{{ partial "helper/icon" "archives" }}</div><h2 class="widget-title section-title">笔记统计</h2><div class="blog-statistics"><div><strong>{{ len $posts }}</strong><span>篇文章</span></div><div><strong>{{ len hugo.Data.blog_categories }}</strong><span>个方向</span></div></div></section>
