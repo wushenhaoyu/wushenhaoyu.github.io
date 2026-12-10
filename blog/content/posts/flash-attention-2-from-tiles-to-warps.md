@@ -71,34 +71,28 @@ KV 内循环 → 每个 block 遍历自己这块 Q 所需的 K/V
 
 **内循环沿 K/V 的 token 维度 `Nk` 展开**，每次取 `BK` 行 K 和同样位置的 `BK` 行 V：
 
-```python
-# 算法伪代码：当前 block 的 Q 块在整个循环中保持不变。
-Q_block = Q[q_begin:q_begin + BQ, :]       # [BQ, D]
-m = full((BQ,), -inf)                     # 每行的运行最大值
-l = zeros((BQ,))                         # 每行的累计指数和
-acc = zeros((BQ, D))                     # 未归一化的输出累加器
+```cuda
+// 固定一个请求、一个 head；blockIdx.x 对应 Q 的行块编号。
+const int q_begin = blockIdx.x * BQ;
 
-for k_begin in range(0, Nk, BK):
-    K_block = K[k_begin:k_begin + BK, :]  # [BK, D]，末块可能不足 BK
-    V_block = V[k_begin:k_begin + BK, :]
+// 先加载 Q[q_begin : q_begin + BQ]，整个循环中复用。
+// 初始化每行的 Softmax 统计量和输出累加器。
 
-    scores = (Q_block @ K_block.T) * scale
-    scores = apply_mask(scores, q_begin, k_begin)  # 如 causal mask
+for (int k_begin = 0; k_begin < Nk; k_begin += BK) {
+    // 加载 K、V 中从 k_begin 开始的 BK 行，处理越界。
+    __syncthreads();
 
-    # 逐行更新在线 Softmax，不能对每个 KV 块独立归一化。
-    m_new = maximum(m, rowmax(scores))
-    alpha, P_block = stable_exp_weights(scores, m, m_new)
-    # alpha = exp(m - m_new), P_block = exp(scores - m_new[:, None])
-    # stable_exp_weights 额外处理整行被 mask 的情况，避免 -inf - (-inf)。
-    l = alpha * l + rowsum(P_block)
-    acc = alpha[:, None] * acc + P_block @ V_block
-    m = m_new
+    // 当前 Q 块 × 当前 K 块：计算分数并应用 mask。
+    // 更新在线 Softmax，再乘当前 V 块，累加到输出。
 
-# 所有可见 K/V 处理完后，再逐行归一化。
-O_block = acc / l[:, None]
+    __syncthreads();  // 本轮读完 K/V，再加载下一块。
+}
+
+// 所有 KV 块处理完，归一化并写回当前 Q 块对应的 O。
 ```
 
-这里假设每个有效 Q 至少有一个可见 K；实际 Kernel 还需处理 padding、越界和特殊 mask，并可跳过整块不可见的 K/V。
+这里只展示 CUDA 的循环骨架，省略具体访存、归约和矩阵乘实现。Q 块固定，`k_begin` 沿 KV token 方向前进；causal Attention 还可以提前缩小需要遍历的范围。
+
 在这条普通前向路径中，不是每个 K/V 块都对应一个新的 CUDA block。**Q 方向是 block 之间的并行，KV 方向是每个 block 内部的循环。** Split-KV 是另一种分工，本文先不展开。
 
 causal Attention 可以跳过整块都不可见的 K/V；当 tile 中只有部分位置可见时，通过 mask 排除未来位置。
