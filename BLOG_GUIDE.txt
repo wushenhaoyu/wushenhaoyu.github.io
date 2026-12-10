@@ -1,9 +1,9 @@
 博客源码：blog/content/，文章放在 blog/content/posts/。
 主题配置：blog/hugo.toml；样式：blog/assets/css/extended/custom.css。
-PaperMod 主题固定为子模块指定的 commit，可通过 git submodule update --init 获取。
+Stack 主题固定为子模块指定的 commit，可通过 git submodule update --init 获取。
 
 当前采用 GitHub Pages 从 main 根目录发布：根目录 HTML 为生成结果。
-发布修改时，先使用 Hugo 0.172.0 运行 ./build.sh，审查生成结果，然后提交源码和生成文件。
+发布修改时，先使用 Hugo 0.172.0 与 Dart Sass 1.97.3 运行 ./build.sh，审查生成结果，然后提交源码和生成文件。
 有多篇文章后可迁移到 GitHub Actions 自动构建，届时不必提交生成文件。
 
 本地开发预览：hugo server --source blog --baseURL http://localhost:1313/
