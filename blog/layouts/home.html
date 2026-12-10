@@ -1,6 +1,6 @@
 {{ define "main" }}
 {{ $paginator := partial "helper/paginator.html" . }}
-<section class="article-list">{{ range $paginator.Pages }}{{ partial "article-list/default" . }}{{ end }}</section>
+<section class="article-list">{{ range $paginator.Pages }}{{ partial "article-list/default" . }}{{ else }}<article class="category-explainer"><h2>笔记，慢慢积累。</h2><p>目前还没有发布文章，可以先从分类目录了解各个学习方向。</p><a href="/categories/">浏览分类</a></article>{{ end }}</section>
 {{ partial "pagination.html" . }}{{ partial "footer/footer" . }}
 {{ end }}
 {{ define "right-sidebar" }}{{ partial "sidebar/right.html" (dict "Context" . "Scope" "homepage") }}{{ end }}
