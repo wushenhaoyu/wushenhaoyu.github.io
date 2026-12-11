@@ -442,3 +442,12 @@ output, _ = self.o_proj(attn_output)
 [源码：Attention 返回](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L631) · [Qwen3 接输出投影](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/models/qwen3.py#L230-L232)
 
 到这里，这次 Attention 的输入、缓存寻址、计算和输出就接上了。结果仍在 GPU 上，继续交给模型后面的层，不是在这里传回 CPU。
+
+## 相关链接与参考
+
+这次学习中，“为什么不直接调用 `impl.forward()`，而要经过自定义算子入口”这个问题，是借助 **AI-Infra-Handbook** 中关于不透明算子边界的解释才串清楚的。这里记录来源，方便以后回看；具体调用和字段仍以本文链接的 vLLM 源码版本为准。
+
+- [AI-Infra-Handbook](https://github.com/Allen-C-Guan/AI-Infra-Handbook)：涵盖模型、推理系统和编译器的中文学习资料。
+- [第 7 章：自定义算子边界与 vllm-ir](https://github.com/Allen-C-Guan/AI-Infra-Handbook/blob/41263cea43178d829e21ec08961c620eafe809fb/compilers/inductor%20in%20vllm%20book/07-%E8%87%AA%E5%AE%9A%E4%B9%89%E7%AE%97%E5%AD%90%E8%BE%B9%E7%95%8C%E4%B8%8Evllm-ir.md)：重点看 §7.2 和 §7.3.1，解释 Attention 为什么要对编译器保持不透明，以及运行时如何通过 ForwardContext 取回所需信息。链接固定到本次阅读版本。
+- [vLLM：统一 Attention 算子的注册位置](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L870-L874)：对应正文里“注册成自定义算子”的实际代码。
+- [vLLM：direct_register_custom_op 实现](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/utils/torch_utils.py#L1009-L1046)：继续追踪算子签名如何生成，以及如何绑定执行函数。
