@@ -94,3 +94,9 @@ noClasses = false
 lineNos = false
 [markup.goldmark.renderer]
 unsafe = false
+
+[markup.goldmark.extensions.passthrough]
+enable = true
+[markup.goldmark.extensions.passthrough.delimiters]
+block = [['$$', '$$']]
+inline = [['$', '$']]
