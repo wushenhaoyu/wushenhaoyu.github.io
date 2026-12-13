@@ -1,18 +1,22 @@
 +++
-title = '浅看 torch.compile：它在推理引擎里做什么？'
+title = 'torch.compile 在推理引擎里做什么？从 FX 图到分段执行'
 date = '2026-12-11T14:31:55+08:00'
 draft = false
 categories = ['compilers']
 tags = ['PyTorch', 'torch.compile', 'vLLM', 'SGLang']
-description = '从一段逐元素计算出发，认识 Dynamo、FX Graph、Inductor，以及编译和 CUDA Graph 的分工。'
+description = '用一次断图实验区分 Dynamo 捕获、算子边界、引擎切图与 CUDA Graph 重放。'
 +++
 
 ## 1. 一段逐元素计算能省掉什么？
 
 ```python
+import torch
+
 def step(x, bias):
     return torch.relu(x * 2 + bias)
 
+x = torch.ones(32, 128)
+bias = x[0]
 compiled_step = torch.compile(step)
 out = compiled_step(x, bias)
 ```
@@ -29,14 +33,85 @@ out = compiled_step(x, bias)
 
 GPU 上的逐元素链可以生成 Triton kernel。遇到矩阵乘，Inductor 也可以选择已有的库实现。
 
-## 2. 下一轮还能复用吗？
+## 2. Dynamo 实际捕获了什么？
+
+把默认后端临时换成一个打印函数。Dynamo 每交来一个 FX Graph，它就打印一次图对应的 Python 代码：
+
+```python
+def inspect_graph(gm, inputs):
+    print(gm.code)
+    return gm.forward
+
+x = torch.ones(32, 128)
+bias = x[0]
+run = torch.compile(step, backend=inspect_graph, fullgraph=False)
+run(x, bias)
+```
+
+本地 PyTorch 2.14 的输出去掉参数别名和清理语句后如下：
+
+```python
+y = x * 2
+add = y + bias
+relu = torch.relu(add)
+return (relu,)
+```
+
+这里看到三个计算节点。能否合成一个 GPU kernel，要看后续后端。这个实验用 CPU 张量观察捕获过程，打印后直接执行 FX 图，跳过了 Inductor。
+
+## 3. Graph Break 会切在哪里？
+
+把上例中的 `step` 换成下面的函数，重新调用 `torch.compile`：
+
+```python
+def step(x, bias):
+    y = x * 2
+    torch._dynamo.graph_break()
+    return torch.relu(y + bias)
+```
+
+这次 `inspect_graph` 被调用两次：
+
+| 捕获结果 | 输入 | 计算 | 返回 |
+|---|---|---|---|
+| 图 1 | `x` | `y = x * 2` | `y` |
+| 图 2 | `y, bias` | `relu(y + bias)` | 结果 |
+
+**原本可以留在融合 kernel 内的中间值 `y`，现在必须跨图传递。** 即使换回 Inductor，两张图独立编译时也无法把乘法和后面的加法直接融合。
+
+真实代码里，`if x.sum() > 0:` 这种由张量值决定的 Python 分支可能触发断图。若一段日志或调试逻辑频繁打断捕获，可以用 `@torch.compiler.disable` 把它集中放到 eager 执行。若目标是检查整段代码能否完整捕获，用 `fullgraph=True` 让断图直接报错。
+
+## 4. Guards 决定下一轮能否复用
 
 假设输入形状是 `[tokens, hidden]`。Dynamo 会检查 dtype、device、stride、尺寸约束等 Guard。
 
 - `tokens` 从 32 变成 64，若动态维度覆盖这两个值，就可以复用。没有匹配版本时，可能触发重编译。
 - `seq_lens` 仍是形状为 `[32]` 的张量，只把某个请求的历史长度从 100 改成 101。若长度仅作为 GPU 数据参与计算，输入形状和执行路径都没变。
 
-## 3. 手写 Attention 留给编译器什么？
+**断图发生在捕获过程中，Guard 失配发生在尝试复用已有版本时。** 排查时可打开日志：
+
+```bash
+TORCH_LOGS="graph_breaks,recompiles,guards" python demo.py
+```
+
+## 5. Inductor 怎样判断能不能融合？
+
+回到没断图的 `relu(x * 2 + bias)`。输出 `[i,j]` 只需要 `x[i,j]` 和广播后的 `bias[j]`。三步共享一套输出坐标，可以在同一轮迭代内算完。
+
+换成 `x / x.sum(dim=1, keepdim=True)`，输出每一列都需要整行的和。即使最后一步是逐元素除法，也要先完成行归约。能否在一个 kernel 内完成，还取决于行宽、布局和片上资源。
+
+读 Inductor IR 时，可以先辨认这几类常见表示：
+
+| IR | 调度时关心什么 |
+|---|---|
+| `Pointwise` | 上下游下标能否对应，中间值能否直接内联 |
+| `Reduction` | 哪些维度要归约，前后计算能否一起完成 |
+| `TemplateBuffer` | 用哪种矩阵乘模板，是否支持在写回时融合 bias 或激活 |
+| `ExternKernel` | 调用已有实现，满足它的输入输出布局要求 |
+
+例如 GEMM 接 ReLU，若选中的模板支持相应 epilogue，就有机会在写回前完成激活。若调用的外部接口只提供 GEMM，编译器通常只能在调用后另行处理 ReLU。
+
+## 6. 手写 Attention 留给编译器什么？
 
 在 [vLLM 的 Triton 路径](/posts/vllm-attention-from-model-to-triton/) 中，`Attention.forward()` 通过自定义算子调用后端。直接调用普通 Python 方法时，Dynamo 可能继续追踪其内部；注册成不透明算子后，图中只保留调用节点。
 
@@ -50,7 +125,29 @@ GPU 上的逐元素链可以生成 Triton kernel。遇到矩阵乘，Inductor �
 
 [vLLM Attention 的算子注册位置](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L870-L874)
 
-## 4. 编译和 CUDA Graph 各省哪一步？
+封装自己的算子时也要做选择。`torch.library.custom_op` 默认将实现视为不透明；`torch.library.triton_op` 允许编译栈追踪包装函数中的计算和 Triton 调用。能追踪包装层并不保证编译器会改写手写 kernel 内部的循环。
+
+## 7. vLLM 和 SGLang 为什么还要主动切图？
+
+假设 Dynamo 已完整捕获一段计算：
+
+```text
+QKV 投影 → RoPE → Attention → 输出投影 → 残差加法
+```
+
+如果 Attention 的执行依赖动态元数据，当前后端又不支持整段 CUDA Graph 重放，引擎仍可按算子名把这张 FX 图分开：
+
+```text
+片段 A：QKV 投影 → RoPE
+单独执行：Attention
+片段 B：输出投影 → 残差加法
+```
+
+这时 A、B 可以分别编译并捕获。运行时重放 A，执行本轮 Attention，再重放 B。具体切点由配置决定；后端支持整图捕获时，Attention 也可以一起重放。
+
+源码入口：[vLLM split_graph](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/compilation/backends.py#L580-L618) · [SGLang 分段后端](https://github.com/sgl-project/sglang/blob/52dd39189390e7ec1ea0cef229a1eac27e11fe31/python/sglang/srt/compilation/backend.py#L432-L438)
+
+## 8. 编译和 CUDA Graph 各省哪一步？
 
 沿用开头的例子，编译有机会把三个 kernel 融成一个。CUDA Graph 即使捕获的仍是三个 kernel，也能通过一次 replay 提交，减少 CPU 逐个发起调用的开销。
 

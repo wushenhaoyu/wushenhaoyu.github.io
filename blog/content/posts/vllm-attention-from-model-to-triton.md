@@ -26,7 +26,32 @@ Q 按本轮 token 排列，KV 按历史缓存块存储。**一条 Q 怎么找到
 
 [Attention.forward()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L537) 在这条路径上调用 `torch.ops.vllm.unified_attention_with_output`。这个自定义算子让 Dynamo 在图里保留一个节点，避免继续追踪后端的 Python 实现。普通方法调用本身没有这种边界。
 
-算子接口传入层标识，执行时再找回对象。这个过程分三步：
+### 编译时，为什么不直接调用 impl？
+
+如果写成 `self.impl.forward(...)`，Dynamo 可以继续进入普通 Python 方法。后端内部读取当前批次的 metadata、选择执行分支、启动 kernel，这些细节都可能成为追踪对象。vLLM 在 [Attention 初始化时](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L479-L483) 根据平台决定是否把这段执行封起来：
+
+```python
+self.use_direct_call = not current_platform.opaque_attention_op()
+```
+
+在本文的 CUDA 路径中，`use_direct_call=False`。下面是[注册代码](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L870-L874)：
+
+```python
+direct_register_custom_op(
+    op_name="unified_attention_with_output",
+    op_func=unified_attention_with_output,
+    mutates_args=["output", "output_block_scale"],
+)
+```
+
+- `op_name` 决定 `torch.ops.vllm` 下的调用名，`op_func` 绑定实际执行函数。
+- `mutates_args` 告诉编译器哪些参数可能被原地修改。这个函数返回 `None`，结果直接写进调用方分配的 `output`。
+
+**不透明的是算子内部，调用仍然留在 FX 图里。** 编译器可以优化前后的可见计算，通常无法把外面的逐元素操作融合进 Attention 内核。这与 [Dynamo 断图](/posts/torch-compile-in-inference-engines/) 有区别。
+
+### 执行时，怎样找回这一层？
+
+这里有两次注册。上面的注册把**算子名映射到执行函数**，所有层共用。下面的登记把**层名映射到具体实例**，每层都有自己的权重配置和 KV 存储。
 
 1. **建模型**。在[Attention 初始化阶段](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L485)登记 `static_forward_context[prefix] = self`。每个 Worker 保存自己的层对象。
 2. **跑一批请求**。ModelRunner 在 forward 前[设置当前上下文](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/model_runner.py#L2188)，把层表、本轮 metadata 和写入位置放进 ForwardContext（见[ForwardContext 的创建和设置](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/forward_context.py#L226)）。退出 `with` 后恢复旧值。
@@ -39,7 +64,24 @@ Q 按本轮 token 排列，KV 按历史缓存块存储。**一条 Q 怎么找到
 | `layer_slot_mapping` | 新 token 的 K/V 写到哪里 |
 | `attn_metadata` | 从哪里读历史 KV，各请求的 Q 和 KV 有多长 |
 
-这条路径先按 slot mapping 写入新 K/V。随后 [TritonAttentionImpl.forward()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/attention/backends/triton_attn.py#L592) 把缓存转置、拆成 K 和 V 两个视图，逻辑形状都是 `[物理块, 块内位置, KV head, D]`，底层存储不变。
+在[注册函数内部](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L850-L867)，最终仍然调用 `self.impl.forward(...)`。这里的 `self` 来自 `get_attention_context(layer_name)`，因为算子接口传入的是层标识。
+
+### 为什么传一个用完就删的空张量？
+
+当后端独立更新缓存、当前层需要写新 KV 时，[调用处](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L611-L631)有两步：
+
+```python
+dep = torch.ops.vllm.unified_kv_cache_update(key, value, encoded)
+torch.ops.vllm.unified_attention_with_output(
+    query, key, value, output, encoded, kv_cache_dummy_dep=dep,
+)
+```
+
+[第一步](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/layers/attention/attention.py#L797-L821)按 slot mapping 把新 K/V 写进缓存，返回 `key.new_empty(0)`。第二步进入函数就 `del kv_cache_dummy_dep`。
+
+原因在于 KV Cache 从上下文里取，两个节点的显式参数没有直接表达“前者写缓存、后者读缓存”。让第二个节点消费第一个节点的返回值，图上就有了**先写后读**的依赖。空张量只传递顺序，实际 KV 始终在缓存里。
+
+随后 [TritonAttentionImpl.forward()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/attention/backends/triton_attn.py#L592) 把缓存转置、拆成 K 和 V 两个视图，逻辑形状都是 `[物理块, 块内位置, KV head, D]`，底层存储不变。
 
 注意两个相似的函数名。上面的 `unified_attention_with_output` 负责调用选定的 impl。下面的 `unified_attention` 是 Triton 后端自己的 kernel 启动入口。
 
