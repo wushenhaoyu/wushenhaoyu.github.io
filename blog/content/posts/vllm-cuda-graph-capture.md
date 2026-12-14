@@ -238,7 +238,44 @@ self._candidates[(200, 0)] = [P256]
 
 源码 · [描述符和三张表](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/cudagraph_utils.py#L315-L430) · [形状计算](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/config/compilation.py#L54-L76)
 
-现在退出 `_init_candidates()`。等 Worker 完成 KV Cache 分配和绑定，控制权回到第 1 节最后一行 `self.model_executor.compile_or_warm_up_model()`。
+### 3.4 为什么 3 个 Decode token 也能查到 P128？
+
+**`_candidates` 回答的是「只看本轮 token 总数和 LoRA 数，哪些通用档位值得尝试？」** 建表时还没有真实请求。键里没有 Prefill 或 Decode 这个字段，所以纯 Decode、纯 Prefill 和混合批次都能查这张表。
+
+沿用上面的配置，P128 是 128 个 token 的 PIECEWISE 档位，P 代表 PIECEWISE。假设没有启用 LoRA，字典展开后大致如下。
+
+```python
+# 键 = (本轮 token 总数, LoRA 数)，值 = 候选描述符列表
+self._candidates = {
+    (1,   0): [P128],
+    (3,   0): [P128],
+    # ... 省略中间的键
+    (128, 0): [P128],
+    (129, 0): [P256],
+    (200, 0): [P256],
+    (256, 0): [P256],
+    (257, 0): [P512],
+    # ...
+    (512, 0): [P512],
+}
+```
+
+为什么 3 对应 P128？本例最小的通用档就是 128。`_init_candidates()` 按尺寸从小到大遍历，用 `groupby` 把同一尺寸的描述符放到一起，再把这组引用填到上一档尚未覆盖的区间。P128 覆盖 0～128，P256 接着覆盖 129～256。同一尺寸可能有不同微批配置，所以值用列表保存。
+
+**查到 P128，最终就跑 P128 吗？** 看两个总数相同的批次。
+
+| 本轮请求组成 | 通用表查到 | 加入 Decode 专用候选后 | 本例最终选择 |
+|---|---|---|---|
+| 3 条 Decode，各算 1 个 token | `[P128]` | `[D4, P128]` | D4 |
+| 1 条 Prefill 算 2 个 token，1 条 Decode 算 1 个 | `[P128]` | `[P128]` | P128 |
+
+第一批符合 uniform Decode 条件，`dispatch()` 会把专用表中下标 3 对应的 D4 插到队首。D4 通过兼容性检查就直接返回。第二批没有专用候选，只有通用档参与检查。
+
+为什么同一张分段图能处理不同的请求组合？以 QKV 投影为例，补齐到 P128 后，参与投影的输入形状都是 `[128, hidden_size]`。每行独立做线性变换，无需知道请求边界。到了作为分段边界的 Attention，才根据本轮的 `attn_metadata` 区分请求、查各自的 KV Cache。这也解释了第 3.2 节里 P128 这类描述符为什么可以让 `num_reqs=None`。
+
+源码 · [按区间填表](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/cudagraph_utils.py#L412-L430) · [组合候选并检查兼容性](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/cudagraph_utils.py#L561-L605)
+
+回到启动流程。现在退出 `_init_candidates()`。等 Worker 完成 KV Cache 分配和绑定，控制权回到第 1 节最后一行 `self.model_executor.compile_or_warm_up_model()`。
 
 ## 4. 第二次调用：Worker 预热后进入 capture_model()
 
