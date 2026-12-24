@@ -7,141 +7,146 @@ tags = ['vLLM', 'PD 分离', 'KV Cache', 'NIXL']
 description = '从 Proxy 派发到首 token 返回，跟着一条请求看两套 Scheduler 怎样交接 KV、安排计算和释放资源。'
 +++
 
-一条正在生成的回答，可能因为同一批里塞进了另一个用户的长 prompt，突然停顿一下。长输入的 Prefill 一轮要处理很多位置，Decode 却只想尽快跑完这一轮，吐出下一个 token。PD 分离让两张卡分别承担这两种工作，代价是要把上下文从一张卡交给另一张卡。
+**PD 分离（Prefill–Decode Disaggregation）把一次大模型推理拆给两组独立的推理实例。** Prefill 实例（P）读完输入，留下每层 Attention 的 Key 和 Value。Decode 实例（D）接过这些 KV Cache，继续逐个生成 token。用户始终只发一次请求。
 
-## 一条请求的全程
+为什么值得拆开？想象你正在看一段回答逐字输出，另一位用户刚好提交了一篇长文。长文的 Prefill 能同时计算许多输入位置，已经开始生成的请求每轮通常只前进一步。如果两者排在同一批里，长文占用的计算时间就可能让你的下一个字迟迟不出现。
 
-假设用户发来请求 A，输入 2048 个 token，最多生成 128 个。P 负责 Prefill，D 负责 Decode。**沿着请求看，Proxy 先找 P，再找 D。沿着数据看，KV 从 P 直接到 D。** 两条路径在 D 的第一次模型计算前汇合。
+把两段工作放到不同的 GPU 上，D 就能按自己的节奏生成。代价是每条新请求都多了一次交接。**理解这套架构，关键是看清请求怎么走、KV 怎么走，以及两者在哪里汇合。**
+
+## 整体架构
+
+下面采用最简单的 1P1D 部署。P 和 D 各占一张 GPU，各自加载完整的 Qwen3-8B，各有一套调度器、模型执行进程和显存池。
 
 ```mermaid
+%%{init: {"flowchart":{"rankSpacing":32,"nodeSpacing":30,"padding":10}}}%%
+flowchart TB
+    U["用户"] <--> G["Proxy · 请求路由"]
+    G <-->|输入与交接参数| PS
+    G <-->|输入与输出流| DS
+    subgraph P["P · Prefill 实例"]
+        PS["Scheduler · 管理源块"]
+        PW["Worker · GPU 0 的 KV 池"]
+        PS --- PW
+    end
+    subgraph D["D · Decode 实例"]
+        DS["Scheduler · 分配目标块"]
+        DW["Worker · GPU 1 的 KV 池"]
+        DS --- DW
+    end
+    PW ==>|KV 数据| DW
+```
+
+图中省略了实例内部的 API Server 和 Executor。读图时沿两条路径看就够了。
+
+- **请求路径经过 Proxy。** 它先把输入交给 P，再把原始输入和 P 返回的交接参数发给 D，最后把 D 的输出流转给用户。
+- **数据路径连接两个 KV 池。** P 返回的参数里有地址和块号。D 根据这些信息直接读取 KV，大块张量无须经过 Proxy。
+
+vLLM 用 **KV Connector** 把这两条路径接起来。每个实例里都有调度侧和执行侧两个角色。Scheduler 侧知道哪些请求需要交接、哪些块必须保留。Worker 侧能访问显存，负责执行传输并报告结果。
+
+## 一次请求的完整流程
+
+先从头到尾看一次。假设请求 A 输入 2048 个 token，要求最多输出 128 个。D 恰好已经缓存了开头 512 个 token 的系统提示词，因此只需要接收剩下的 1536 个位置。
+
+```mermaid
+%%{init: {"sequence":{"mirrorActors":false,"actorMargin":35,"width":110,"height":40,"messageMargin":19,"boxMargin":5,"noteMargin":6,"diagramMarginY":6,"showSequenceNumbers":false}}}%%
 sequenceDiagram
-    participant U as 用户
+    participant C as 用户
     participant G as Proxy
     participant P as P 实例
     participant D as D 实例
-    U->>G: A，输入 2048，最多输出 128
-    G->>P: ① 原 prompt，最多输出 1
-    P->>P: ② Prefill，保留 128 块 KV
-    P-->>G: 返回交接参数
-    G->>D: ③ 原请求和交接参数
-    D->>D: 命中 32 块，分配 96 块
-    D->>P: ④ 请求读取缺少的部分
-    P-->>D: 96 块 KV
-    P->>P: 收齐读完通知后释放源块
-    D->>D: ⑤ 重算末尾位置，采样
-    D-->>G: 首 token 和后续输出
-    G-->>U: 流式返回
+    C->>G: ① 原始请求
+    G->>P: prompt，最多生成 1 个 token
+    P->>P: ② 计算输入，保留 KV
+    P-->>G: 交接参数
+    G->>D: ③ 原始请求和交接参数
+    D->>D: 查前缀，分配接收块
+    D->>P: ④ 按需握手，发起读取
+    P-->>D: 缺少的 1536 个位置的 KV
+    par 两端分别处理完成状态
+        P->>P: 收齐通知，释放源块
+    and
+        D->>D: 恢复调度，重算末位
+    end
+    D-->>G: ⑤ 首 token 和后续输出
+    G-->>C: 流式返回
 ```
 
-本文跟踪 vLLM `8c17e469` 的 [NIXL Pull 测试 Proxy](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py#L213-L244)。P、D 各一张卡，各自运行一套完整的 Qwen3-8B，使用普通全注意力、BF16 KV，关闭投机解码。两边各有自己的 Scheduler 和 KV Cache 池。每块容纳 16 个 token。下文的首 token 交接方式取决于这份 Proxy 的实现。
+**P 回复 Proxy 时，KV 仍留在 P 上。D 读完后，P 就能释放这些块，无须等用户读完整段回答。** 这两个时刻决定了请求在两边各占用多久的显存。
 
-## 1. Proxy 把请求交给 P
+## 对照源码看五个阶段
 
-Proxy 收到 A 后，保留用户原来的生成要求，另外准备一份给 P 的请求。[发给 P](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py#L153-L180) 时，Proxy 把这份请求的 `max_tokens` 设为 1。它只想让 P 完成预填充，尽快交接。
+以下跟踪 vLLM `8c17e469` 的 [NIXL Pull 测试 Proxy](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py#L213-L244)。假设普通全注意力、每块 16 个 token、不使用投机解码。首 token 由谁返回取决于网关的交接策略，下面讲的是这个示例的选择。
 
-这个设置容易让人误以为用户会直接收到 P 生成的第一个 token。先看 P 返回时，Proxy 究竟从响应里取走了什么。
+### ① Proxy 派发预填充请求
 
-## 2. P 完成 Prefill，交出块号
+Proxy 为 P 准备一份请求副本，把 [max_tokens 设为 1](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py#L153-L180)。这个参数限制的是输出长度，2048 个输入位置仍要全部处理。这样 P 完成 Prefill 并采样一次就能结束，原请求的 128 个输出额度留给 D。
 
-P 的 Scheduler 为 A 分配 2048 ÷ 16 = 128 个块。Worker 跑完模型的所有层，每层 Attention 都把 K、V 写进本地 KV Cache。P 采样一个 token 后达到本次输出上限，计算结束。
+### ② P 完成计算，交出块号
 
-此时若按普通请求释放这 128 个块，D 来读时它们可能已经分给了别的请求。于是 P 侧的 [request_finished()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py#L254-L301) 同时交出两样东西。给本地 Scheduler 的是延迟释放标记，给 Proxy 的是包含 128 个块号的交接参数。P 的计算已经结束，A 仍持有这些块。
+P 分配 2048 ÷ 16 = 128 个块。模型每经过一层 Attention，就把该层的 K 和 V 写进本地 KV Cache。
 
-[收到 P 的回复](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py#L226-L234) 后，Proxy 取出 `kv_transfer_params`。里面有 P 的引擎 ID、握手地址、请求 ID 和远端 Block ID 列表。P 采样出来的那个 token 没有追加到 prompt。[发给 D](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py#L236-L244) 时，Proxy 保留用户原来的生成要求。
+通常，请求结束就能归还块。这里如果立即归还，下一条请求可能覆盖 D 正要读的数据。因此 [request_finished()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py#L254-L301) 一边通知本地 Scheduler 延迟释放，一边返回交接参数 `kv_transfer_params`，其中记录了 P 的引擎 ID、握手地址、请求 ID 和 128 个源块号。
 
-此时，**D 有了完整的 prompt 和一份远端块号列表，KV 本身还留在 P 的显存里。**
+[Proxy 从回复里取出交接参数](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py#L226-L244)，随原始 prompt 发给 D。它没有把 P 采样的 token 追加到输入末尾。这一点决定了第 ⑤ 步的做法。
 
-## 3. D 查前缀，为缺少的部分留位置
+### ③ D 核对已有前缀，分配接收空间
 
-D 把 A 放入自己的等待队列。假设输入开头的 512 个 token 是一段重复使用的系统提示词，D 已经缓存了它。
-
-从 [Scheduler.schedule() 的等待队列分支](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L1144-L1164) 开始，先查本地前缀，得到 512。然后把按块对齐的命中长度交给 [get_num_new_matched_tokens()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py#L37-L70)。
-
-在这条普通全注意力路径中，Connector 根据 prompt 长度确定可从 P 复用的范围，再扣除 D 已有的前缀。这里用不到一次新的远端哈希查询。
+D 要原始 prompt 的一个原因是能用它查自己的前缀缓存。[Scheduler.schedule()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L1144-L1164) 先得到本地命中长度，再调用 [get_num_new_matched_tokens()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py#L37-L70)，从 P 可提供的范围中扣除本地已缓存的部分。
 
 | 输入位置 | D 的处理 | 块数 |
 |---|---|---:|
-| 0～511 | 复用本地已有的块 | 32 |
-| 512～2047 | 从 P 读取，先准备写入位置 | 96 |
+| 0～511 | 直接复用本地前缀 | 32 |
+| 512～2047 | 预留位置，等待远端数据 | 96 |
 
-返回的 `(1536, True)` 表示有 1536 个 token 可以异步加载。于是 [本轮 num_new_tokens 设为 0](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L1325-L1328)。这个 0 说的是计算量，存储空间还得照常准备。
+Connector 返回 `(1536, True)`，表示可以异步加载 1536 个位置。于是出现了看似矛盾的两行调度结果。
 
-[allocate_slots()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/kv_cache_manager.py#L601-L625) 把两部分都交给 Coordinator。跟进 [单类型 Manager](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/single_type_kv_cache_manager.py#L475-L485)，最后做的减法很直观。
+- [num_new_tokens = 0](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L1325-L1328) 表示这一轮不把该请求送进模型计算。
+- [allocate_slots()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/kv_cache_manager.py#L601-L625) 仍要给它准备空间。接入已有的 32 块后，[从块池取出](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/single_type_kv_cache_manager.py#L475-L485) 128 − 32 = 96 块。这些块已经分给请求，内容还不能使用。
 
-```python
-num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
-allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
-req_blocks.extend(allocated_blocks)
-```
+### ④ Worker 搬运 KV，调度器接收结果
 
-请求总共需要 128 块，前 32 块已经接入，所以从池里取 96 块。现在 D 的块表已经有 128 项，但后 96 项里的 KV 还不能读。
+A 此时处于 `WAITING_FOR_REMOTE_KVS`。一个常见的疑问是，A 没有进入本轮计算批次，Worker 怎么知道要替它搬数据？
 
-## 4. D 发起传输，两个调度器分别收尾
-
-此时 A 在 D 上暂时没有模型计算任务，依然可以有传输任务。两种任务都能装进同一份 `SchedulerOutput`。这里就能看清 KV Connector 两个角色的分工。
-
-| 角色 | 在 P 上负责什么 | 在 D 上负责什么 |
-|---|---|---|
-| Scheduler 侧 | 留住待交接的块，返回块号 | 算出缺多少 KV，分配接收块 |
-| Worker 侧 | 提供已注册的 KV，收取读完通知 | 发起读取，报告完成状态 |
-
-[Scheduler](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L1520-L1540) 调用 `update_state_after_alloc()` 时，传的是 `get_blocks(request_id)`，也就是 A 的全部 128 块。若前一步仍在执行，这次登记可以推迟。
-
-[调度侧 Connector](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py#L149-L183) 从中挑出尚未登记缓存哈希的块。在这个例子里正好是新分配的 96 块。随后把 A 记进 `_reqs_need_recv`。
-
-沿着 [build_connector_meta()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L500-L523) 看，Worker 能拿到 A，靠的是下面这条路径。
+**同一份 SchedulerOutput 可以同时带计算任务和传输任务。** 假设请求 B 正在生成，Worker 这一轮可以为 B 运行模型，同时推进 A 的传输。A 走的是下面这条路径。
 
 ```text
-Scheduler 侧的 _reqs_need_recv[A]
-    ↓
-SchedulerOutput.kv_connector_metadata
-    ↓
-Worker 侧的 metadata.reqs_to_recv[A]
-    ↓
-start_load_kv() → _read_blocks_for_req()
+D 的 Scheduler
+  update_state_after_alloc()   登记 A 的 96 个接收块
+  build_connector_meta()       生成本轮传输计划
+            ↓
+  SchedulerOutput.kv_connector_metadata
+            ↓
+D 的 Worker
+  start_load_kv()              首次连接时握手，随后发起 READ
+  get_transfer_results()       检查在途任务
+            ↓
+  ModelRunnerOutput.kv_connector_output
+            ↓
+D 的 Scheduler                 登记 A 的接收结果
 ```
 
-哪怕 A 还没进 `scheduled_new_reqs`，传输任务也能送到 Worker。
+读源码时，顺着 [分配后的登记](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py#L149-L183)、[计划下发](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L500-L523) 和 [Worker 收集结果](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/kv_connector.py#L147-L166) 三个位置就能跟住 A。这条路径可能跨越多个调度轮次。
 
-D 的 Worker 按这份计划从 P 拉取后 96 块。在等待期间，A 的状态是 `WAITING_FOR_REMOTE_KVS`。其他已就绪的请求仍可执行。传输完成后，两端的 Worker 分别通过本地的 `ModelRunnerOutput` 把结果交回自己的 Scheduler。
+正常完成后，P 侧的 `finished_sending` 让 Scheduler 可以归还源块。D 侧的 `finished_recving` 让 Scheduler 知道数据已到，[下次检查等待队列](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L3730-L3745) 时再恢复 A。能否立刻运行还取决于本轮预算。
 
-- P 收到 `finished_sending`，可以解除 A 对源块的占用。此时 D 可能连第一个输出 token 都没生成。
-- D 收到 `finished_recving`，先登记完成。等 [Scheduler 再次检查等待队列](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L3730-L3745)，A 才回到普通等待状态，争取本轮计算预算。
+### ⑤ D 生成首 token，Proxy 转发回答
 
-两边的收尾可以独立推进。只要 D 已经拿到本地副本，后续生成就不再依赖 P 保留这批块。
+D 已经有了 2048 个位置的 KV，为什么还要做一次模型计算？
 
-## 5. D 生成首 token，Proxy 转发输出
+Attention 缓存的是每层的 K、V。采样需要最后一个输入位置经过整个模型后的隐藏状态，再由 LM Head 算出词表分数。P 没有把这份隐藏状态传过来，Proxy 也没沿用 P 的采样结果。
 
-等所有 KV 就绪，D 还差一样东西。回想模型最后一层的输出，采样需要经过这条路径。
-
-```text
-最后一个输入位置的 hidden state
-    → LM Head
-    → 词表 logits
-    → 采样第一个输出 token
-```
-
-KV Cache 留下了每层 Attention 要用的 K 和 V。只拿到它们，D 手上仍然没有最后一个位置经过整个模型后的 hidden state。测试 Proxy 也没有把 P 的采样结果当作第一个输出。
-
-所以 [D 的 Scheduler](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L3715-L3725) 在完整命中时会做这个调整。
+所以在完整命中的情况下，[D 的 Scheduler](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L3715-L3725) 会把计算进度回退一个位置。
 
 ```python
 request.num_computed_tokens = request.num_tokens - 1
 ```
 
-从 2048 回到 2047。下一轮，D 用原 prompt 的最后一个 token 作为输入，读取前 2047 个位置的历史 KV，重新算出最后一行，得到 logits。后续就进入普通的自回归生成。
+从 2048 回到 2047。D 以最后一个输入 token 为本轮输入，读取前 2047 个位置的历史 KV，重算末尾位置并采样。用户看到的第一个 token 就来自这里。后续走普通 Decode，Proxy 沿原连接转发输出，直到 D 遇到停止条件或达到输出上限。
 
-D 把生成的 token 逐步送回 Proxy，Proxy 沿着用户最初建立的连接转发。直到遇到停止条件或达到用户的输出上限，D 才结束请求并释放它持有的块。
+## 什么时候值得分离？
 
-## 回看请求 A
+回看这条请求，P 承担长输入计算，D 避开了整段 Prefill，却要为交接付出时间和显存。在读取期间，P 仍持有 128 个源块，D 同时占用了 96 个新块。若 D 排队很久，P 的显存也会跟着紧张。
 
-| 时刻 | P 的进度 | D 的进度 | 用户看到什么 |
-|---|---|---|---|
-| P 回复 Proxy | 计算结束，保留 128 块 | 刚拿到交接参数 | 仍在等待 |
-| D 开始读取 | 保留源块 | 已有 32 块，另 96 块待写入 | 仍在等待 |
-| D 读取完成 | 收齐通知后可释放 | KV 齐全，等待调度末尾位置 | 仍在等待 |
-| D 完成首次计算 | 已不在生成路径上 | 采样并继续 Decode | 开始收到回答 |
+我会先看混合部署中，长输入到达时，正在生成的请求是否出现明显的 **ITL（相邻 token 间隔）长尾**。再用相同的 GPU 总数和请求流量对比分离部署，看 ITL 的改善能否抵消新请求 **TTFT（首 token 延迟）** 中增加的排队与交接时间。若瓶颈一直在 D，继续增加 P 的算力还可能让更多 KV 堆在等待交接的队列里。
 
-所以看到 Proxy 发了两次完整 prompt 时，别把两次请求的长度直接加成计算量。这个例子中，P 跑了 2048 个输入位置，D 凭已有和接收的 KV，只需重算最后一个输入位置就能开始采样。
-
-想沿着图中的第 ④ 步继续追踪，可以看 [NixlConnector 如何把 96 个块写入 D 的显存](/posts/vllm-nixl-connector/)。
+想进一步拆开第 ④ 步，可以看 [NixlConnector 如何把 P 的 105 号块读到 D 的 203 号块](/posts/vllm-nixl-connector/)。
