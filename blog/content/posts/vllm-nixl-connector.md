@@ -7,19 +7,28 @@ tags = ['vLLM', 'PD 分离', 'KV Cache', 'NIXL']
 description = '从显存注册、ZMQ 握手到异步 READ，看看两个独立 KV 池如何完成按块传输。'
 +++
 
-P 的 Block 105 要写到 D 的 Block 203。这两个数字由各自的 Scheduler 分配，彼此没有任何约定。D 怎么知道去哪里读、写到哪里，P 又怎么知道这块显存可以复用了？
+在 [PD 分离的请求流程](/posts/vllm-pd-overview/) 中，P 和 D 之间只有一根标着「96 块 KV」的箭头。把这根箭头放大，跟踪其中第一块，就能看到 NixlConnector 从初始化到释放资源的整个过程。
 
-这里看 vLLM `8c17e469` 的 NIXL Pull 路径。P、D 各一张 GPU，模型为 Qwen3-8B，直接传输 GPU 上的 KV。可以把整个实现按信息的有效期分成三层。
+## 从 P 的 105 号块到 D 的 203 号块
 
-| 什么时候准备 | 准备什么 | 可以用多久 |
-|---|---|---|
-| Worker 初始化 | 本地显存注册、描述符 | 当前内存注册有效期间 |
-| 首次连接某个 P | 远端 Agent 和描述符 | 对端注册信息仍有效期间 |
-| 每次读取 | 本次源块、目标块与任务句柄 | 这一次传输 |
+请求 A 有 2048 个 token，每块 16 个。D 已有前 512 个位置的 KV，缺少的第一段是 **token 512～527**。假设 P 把这段存在 105 号块，D 刚好给它分到 203 号块。下面沿用 vLLM `8c17e469` 的 NIXL Pull 路径，P、D 各一张 GPU，Qwen3-8B，直接传输 GPU 上的 KV。
 
-这也解释了为什么你在 P 的 [save_kv_layer()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py#L327-L335) 里只看到 `pass`。Attention 已经把 KV 写进本地显存，稍后由 D 主动 READ。
+```mermaid
+flowchart TD
+    A["① P、D 初始化各自的 KV 池，注册显存"] --> B["② P 写入 105 号块，交出块号并保留数据"]
+    B --> C["③ D 分配 203 号块，下发接收计划"]
+    C --> H{"④ D 已有 P 的有效连接？"}
+    H -->|首次连接| J["ZMQ 握手，准备远端描述符"]
+    J --> R["⑤ D 发起 READ，105 → 203"]
+    H -->|复用| R
+    R --> F["⑥ 数据写入 D 的显存"]
+    F --> P["P 收齐通知，释放源块"]
+    F --> D["D 确认完成，恢复调度"]
+```
 
-## 1. 同一块显存，为什么处理两次？
+## 1. 初始化显存池，准备本地描述符
+
+请求 A 还没来，P 和 D 的 Worker 已经各自分配了 KV Cache。105 和 203 这两个编号此时只是池里的可用位置。
 
 ModelRunner 初始化 KV Cache 后会得到一份字典。按层名查进去，每层都有一个 Tensor。好几层的 Tensor 可能只是同一块底层 Storage 上的不同视图。
 
@@ -51,36 +60,27 @@ Layer 0 起点         Layer 1 起点
 
 步长管「下一块从哪开始」，长度管「这一块读多少」。如果中间有对齐填充，两个值就可能不同。规则排列的很多块可以用一条带步长的描述来表示。[prep_xfer_dlist()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2507-L2511) 返回的句柄让后续请求复用这份描述。
 
-到这里，P 和 D 各自都能描述自己的池。还没人知道对方的布局。
-
-## 2. 为什么 P 的 Worker 有显存，回复握手的却是 Scheduler 侧？
-
-因为 P 启动时已经把回答握手所需的资料收集好了。
-
-```mermaid
-sequenceDiagram
-    participant W as P Worker
-    participant C as P EngineCore
-    participant S as P 调度侧 Connector
-    participant D as D Worker
-    W->>W: 注册本地 KV，准备元数据
-    C->>W: 通过 Executor 索取元数据
-    W-->>C: 按 rank 标识的握手信息
-    C->>S: 汇总后交给 Connector
-    S->>S: 启动 ZMQ 监听线程
-    D->>S: 查询 PP 0、TP 0
-    S-->>D: 返回该 Worker 的握手信息
-```
-
-顺着这份数据走，只需要记三个位置。
+为了让别的实例稍后也能找到这块显存，P 在启动时还会把访问所需的信息交给调度侧。这里有三个步骤。
 
 - [P Worker](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L2072-L2110) 创建 `NixlAgentMetadata`。其中一部分供 NIXL 识别远端 Agent，另一部分描述 KV 区域的地址、块数、长度和步长。Worker 把它编码成字节，加上兼容性校验信息，装进 `NixlHandshakePayload`。
 - [EngineCore](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/engine/core.py#L972-L992) 通过 Executor 的 [collective_rpc](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/executor/abstract.py#L290-L293) 向各 Worker 收集结果，按 `(pp_rank, tp_rank)` 合成字典。单卡时只有一项 `(0, 0)`。
 - [P 调度侧 Connector](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L306-L393) 保存编码后的字典，启动 ZMQ ROUTER 监听线程。D 来问某个 rank 时，直接查表回复。整个过程都不用搬动 KV 张量。
 
-## 3. 第一次读和第二次读差在哪里？
+## 2. P 把 KV 写入 105 号块，保留给 D
 
-假设请求 A 已经由 Proxy 转发给 D。D Worker 准备拉取 KV，走到 [这段判断](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L177-L186)。
+请求 A 到达后，P 的块表把第 33 个逻辑块映射到物理块 105。各层 Attention 根据这个映射写入 token 512～527 的 K 和 V。因此在 P 的 [save_kv_layer()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/connector.py#L327-L335) 里只看到 `pass`。稍后由 D 主动读取这份数据。
+
+P 计算结束时，[request_finished()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py#L254-L301) 要求延迟释放，并把完整的 128 个块号放进 `kv_transfer_params`。Proxy 将这些参数随原 prompt 转给 D。此时 D 知道第 33 项是 105，却还没决定写到哪里。
+
+## 3. D 为接收分配 203 号块
+
+D 的 Scheduler 查到前 32 块可以复用，便从本地池分配剩下的 96 块。第一块恰好是 203。[update_state_after_alloc()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py#L149-L183) 登记这些接收位置，[build_connector_meta()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py#L500-L523) 把计划放进本轮的 `SchedulerOutput`。
+
+D Worker 在 [start_load_kv()](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L49-L86) 里遍历 `metadata.reqs_to_recv`。轮到 A 时，Worker 已经有源块和目标块两份列表。接下来它还需要 P 的通信信息，才能把 105 解释成远端可读的地址。
+
+## 4. 首次连接时，D 向 P 查询显存布局
+
+D Worker 准备拉取 KV，走到 [这段判断](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L177-L186)。
 
 ```python
 if engine_id not in self._remote_agents:
@@ -97,15 +97,11 @@ if engine_id not in self._remote_agents:
 
 下个请求再访问同一个 P，只要注册信息仍有效，就可以复用这些准备工作。心跳也可能把首次握手提前。
 
-| 数据 | 回答的问题 | 什么时候用 |
-|---|---|---|
-| `NixlAgentMetadata` | 这个 Worker 的显存怎样访问？ | 建立或更新连接 |
-| `kv_transfer_params` | 这个请求来自哪个 P，块号有哪些？ | Proxy 交接请求 |
-| `NixlConnectorMetadata` | 本轮有哪些请求要接收 KV，写进哪些块？ | Scheduler 向 Worker 下发任务 |
+握手回调结束后，[start_load_kv() 消费就绪队列](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L84-L86)，再次调用 `_read_blocks_for_req()`。这次已经有了远端描述符，可以接着上次停下的地方走。
 
-## 4. 两个池的块号完全不同，怎么配对？
+## 5. 按 token 位置配对，提交异步 READ
 
-以一个 2048 token 的请求为例。每块 16 个 token，逻辑块和 kernel 块一一对应。D 已经命中前 512 个 token，接下来只缺 1536 个。D 手里有 96 个目标块，P 给了完整的 128 个源块。[普通全注意力分支](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L4140-L4149) 里最值得记住的是这一行。
+两边的逻辑块与 kernel 块在本例中一一对应。D 手里有 96 个目标块，P 给了完整的 128 个源块。[普通全注意力分支](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L4140-L4149) 里最值得记住的是这一行。
 
 ```python
 prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
@@ -121,7 +117,7 @@ prefill_block_ids[i] = prefill_group[-num_decode_blocks:]
 
 这里如果把两列物理块号各自排序，就会把 KV 搬错。**决定配对的是块在请求中的位置。**
 
-随后 Worker 把块号展开到各个 KV 区域的描述符索引，[创建并提交 READ](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L643-L693)。提交时本地目标已经指定好了，所以 D 无须再调用一次 `recv()` 把张量拷进块表。
+随后 Worker 把块号展开到各个 KV 区域的描述符索引，[创建并提交 READ](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L643-L693)。提交时本地目标已经指定好了，所以 D 无须再调用一次 `recv()` 接收张量。
 
 在 [提交传输的地方](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L679-L692)，可以同时看到三种句柄。
 
@@ -140,30 +136,22 @@ self._recving_transfers[request_id].append(handle)
 
 注意 `start_load_kv()` 在 Worker 的执行路径上准备索引并提交任务。握手可以交给后台线程，数据传输也可以异步推进，但 CPU 构建和提交任务仍然要花时间。
 
-## 5. 什么时候算读完？
+## 6. 传输完成，P 和 D 各自收尾
 
-```mermaid
-sequenceDiagram
-    participant P as P
-    participant W as D Worker
-    participant S as D Scheduler
-    S->>W: A 的接收任务
-    W->>P: 提交 READ，附完成通知
-    W->>W: 保存句柄，可继续其他工作
-    P-->>W: 写入 D 的目标块
-    W-->>P: NIXL 完成通知
-    W->>S: finished_recving 包含 A
-    S->>S: 后续调度恢复 A
-    P->>P: 收齐通知后释放 A 的块
-```
-
-图中两端分别检查完成情况。P 释放块和 D 恢复调度之间没有固定的先后顺序。
+一旦 NIXL 写完本次 READ 覆盖的全部区域，D 的 203 号块就有了 512～527 这些位置的 KV。两端分别检查完成情况，P 释放块和 D 恢复调度之间没有固定的先后顺序。
 
 - **D 看传输句柄。** [检查状态](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L3685-L3699) 时，`PROC` 留到后续再查。所有相关读取都成功完成后，Worker 上报 `finished_recving`。Scheduler [先登记完成](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L3778-L3784)，[后续调度](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L3721-L3745) 才让 A 回到等待队列，满足调度条件后继续计算。
 - **P 看完成通知。** READ 提交时附带了 `notif_msg`。P 的 Worker [收齐预期消费者的通知](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_worker.py#L775-L826) 后上报 `finished_sending`，P 的 [Scheduler 释放块](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L3789-L3792)。P 不需要等到 D 生成完 128 个输出 token。
 
-下次调试时，如果 A 一直没出字，先分辨它停在哪一步。还在等握手、READ 已提交但没完成、接收已完成但尚未获准运行，这三个状态都可能表现为「没有输出」。
-
 如果 D 一直没来读怎么办？P [保留源块时会设置期限](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py#L254-L273)，等待中的 D 可以通过心跳续期。若对端失联，P 还有[过期回收路径](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py#L3611-L3641)，避免请求长期占用块池。
 
-相关笔记：[vLLM 的 PD 分离架构与请求生命周期](/posts/vllm-pd-overview/)。
+## 回到 105 → 203，沿着请求 ID 查进度
+
+| 在 D 端看到 A 的位置 | 已经完成了什么 | 下一步看哪里 |
+|---|---|---|
+| `_reqs_need_recv` | Scheduler 留好了 203 号块 | 传输计划有没有送到 Worker |
+| `_ready_requests` | 首次握手成功 | Worker 何时重新尝试 READ |
+| `_recving_transfers` | 已记录传输任务句柄 | 查询句柄是否全部完成 |
+| `finished_recving` | 正常路径下读取已完成 | Scheduler 何时重新调度 A |
+
+整个过程里，105 和 203 始终是两个独立的物理块号。把它们联系起来的是同一段 token 的位置。读完后，P 可以把 105 分给别的请求，D 则继续拿着 203 做后续 Decode。
