@@ -7,7 +7,15 @@ tags = ['vLLM', 'CUDA Graph', 'CUDA']
 description = '沿 EngineCore 到 GPUModelRunner 的调用链，追踪 Decode 和 Prefill 如何确定档位、预热并保存 CUDA Graph。'
 +++
 
-本文跟踪 vLLM ModelRunner V2（源码版本 8c17e469）。启动时，Worker 先列出要捕获的批次形状，再用模拟输入逐档运行模型，记录 GPU 操作。读完只需能回答三个问题：谁触发、按什么形状捕获、图存在哪里。
+**只看一次 Decode。** 每层要做投影、Attention、MLP，CPU 逐个提交 GPU 工作。下一轮换了 token，大部分操作的次序和形状却没变。CUDA Graph 让 CPU 把已经捕获的一组工作一次提交给 GPU。
+
+| 时间 | CPU 做什么 | GPU 之后会使用什么 |
+|---|---|---|
+| 启动时预热 | 准备固定输入缓冲区，先跑通模型 | 已准备好的执行路径和显存 |
+| 捕获时 | 用模拟 batch 记录 GPU 操作、依赖和参数 | 图节点中记下的指针指向这些缓冲区 |
+| 真实请求到来 | 把新 token 等数据写进相同地址，提交图 | 这些地址上本轮的数据 |
+
+为什么启动时要录很多张图？一条请求 Decode 和四条请求 Decode 可能需要不同的启动参数。即便都是三个 token，三条单步 Decode 和混合 Prefill 的 Attention 路径也可能不同。下面看 vLLM `8c17e469` 如何把**输入形状和执行路径**一起记进捕获清单。
 
 教学配置：单卡 Qwen3，`max_num_seqs`=8，无投机解码、LoRA 和微批。假设最终策略为 `FULL_AND_PIECEWISE`，采用默认编译分段路径。复现实验时需要关闭 `enforce_eager`，否则会跳过正式捕获。下文档位为示例。
 

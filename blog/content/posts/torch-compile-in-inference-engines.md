@@ -7,6 +7,16 @@ tags = ['PyTorch', 'torch.compile', 'vLLM', 'SGLang']
 description = '用一次断图实验区分 Dynamo 捕获、算子边界、引擎切图与 CUDA Graph 重放。'
 +++
 
+**看到一段模型代码，先分清三种“图”各自保留了什么。** 例如一层里有矩阵乘、加偏置和激活。它们在 Python 里写成三步，到 GPU 上可能只剩两次 kernel 启动。
+
+| 在哪里停下来 | 能看到什么 | 能回答的问题 |
+|---|---|---|
+| Dynamo 产生的 FX 图 | 三个操作和张量之间的依赖 | 哪个结果被谁使用？ |
+| Inductor 的中间表示与调度 | 读写下标、循环范围，或一次外部库调用 | 加偏置和激活能否共用一次读写？ |
+| 可选的 CUDA Graph | 已选好实现的 GPU 操作和执行依赖 | 下一批能否换掉输入内容，按相同地址重放？ |
+
+如果矩阵乘交给现成库，编译器仍可能把后两步融合。即使完全没有融合，捕获后重放也可能减少 CPU 发射开销。下面先拿一段没有库调用的小函数，看编译器能直接改掉什么。
+
 ## 1. 一段逐元素计算能省掉什么？
 
 ```python
@@ -15,7 +25,7 @@ import torch
 def step(x, bias):
     return torch.relu(x * 2 + bias)
 
-x = torch.ones(32, 128)
+x = torch.ones(32, 128, device="cuda")
 bias = x[0]
 compiled_step = torch.compile(step)
 out = compiled_step(x, bias)

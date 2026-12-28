@@ -9,53 +9,70 @@ description = '用两轮调度对齐真实序列、有效 KV、前缀索引和 C
 
 [1 并行验证](/posts/spec-decode-principles/) · [2 EAGLE-3](/posts/spec-decode-eagle/) · [3 DFlash 与 DSpark](/posts/spec-decode-dspark/) · [4 V2 主流程](/posts/spec-decode-vllm/) · [5 GPU 验证](/posts/spec-decode-rejection/) · **6 KV 与调度**
 
-**为什么输出已经到 90，KV 却只到 60？** 先把“刚算过谁”和“刚预测出谁”分成两行看。以下只看单卡、普通全注意力、整块前缀缓存。
+**请求已经写到「今天的天气很好，我们」，为什么主模型的 KV 只到逗号？** 看这轮输入和输出各自在哪一步产生。
 
-| 位置，从 0 开始 | 4 | 5 | 6 | 7 |
+## 一轮结束后，有三处记录
+
+```text
+CPU  Scheduler 的 Request    已确认哪些词，还要安排几个位置
+             ↓ 调度计划                       ↑ 采样结果
+GPU  Worker 的请求状态       保存词、已计算长度、下一轮草稿
+             ↓ 位置 + 块表
+GPU  每层的 KV Cache         模型实际写下的 K、V 数值
+```
+
+为了看清 GPU 和 CPU 分别在记什么，先按同步调度走。单卡，普通全注意力，每个缓存块放四个位置。开头「今天 / 的 / 天气 / 很」的 KV 在第一块里，最新选出的「好」还没跑过前向。
+
+## 第二块写满了，为什么只认前两个位置？
+
+主模型把「好」和草稿「，适合散步」一起读进去。四个位置都写了 KV。贪心验证时逗号通过，主模型读到逗号后却选了「我们」。
+
+| 第二块内的偏移 | 0 | 1 | 2 | 3 |
 |---|---|---|---|---|
-| Target 实际读入并写了 KV | 50 | 60 | 70 | 80 |
-| 验证后确定的序列 | 50 | 60 | 90 | 尚未确定 |
-| 本轮结束可用的 KV | 50 | 60 | 失效 | 失效 |
+| GPU 刚写下的 KV 属于 | 好 | ， | 适合 | 散步 |
+| 确认后的文本 | 好 | ， | 我们 | 还没生成 |
+| 下一轮开始前可以读吗 | 可以 | 可以 | 不可以 | 不可以 |
 
-90 来自 60 那行的预测。它还没作为输入跑过 Target。下一轮 `[90,100,110,120]` 从位置 6 开始，90 会覆盖 70 留下的 KV，100 会覆盖 80 留下的 KV。
+「我们」只在采样时出现，还没有自己的 KV。下一轮，Worker 要把「我们」放到偏移 2，重新计算 K、V，覆盖「适合」留下的值。只要控制好有效长度，就不用特地清零后两个位置。
 
-## 同一条边界，GPU 和 CPU 怎么算？
+| 谁在更新 | 原来 | 这轮怎么改 | 结果 |
+|---|---:|---|---:|
+| Worker 的文本长度 | 5 | 加上逗号和「我们」 | 7 |
+| [GPU 写回](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/input_batch.py#L617-L635)的计算进度 | 4 | 输入 4 个，扣掉 2 个失效位置 | 6 |
+| Scheduler 的计算进度 | 4 | 先安排到 8，看到拒绝结果再减 2 | 6 |
 
-原来有 5 个真实 token，前 4 个有 KV。本轮输入 4 个，输出 2 个，拒绝 2 个。先假设只有这一轮在途。
+## 别的请求会把旧的「适合」读走吗？
 
-| 记录 | 更新 | 结果 |
+其他请求靠前缀哈希查完整块。自己拿到一个块号可以往里写，并不意味着别人已经能靠哈希找到它。
+
+- [调度时](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/kv_cache_manager.py#L625-L638)，上限是 `min(4+4, 5) = 5`。当时只有五个词确定，三个猜测暂不登记。
+- [回收结果时](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L2494-L2517)，上限到 6。现在知道逗号也对了。没有其他在途计算时，就可以登记到逗号为止的完整块。
+
+本例每块四个位置，5 和 6 都只够登记第一块。换成每块两个位置，逗号就刚好补齐第三块。即使请求在这轮结束，其他请求也有机会复用它。这就是两次调用会产生不同结果的情况。
+
+## 开启异步调度，为什么可以先排下一轮？
+
+把刚才这轮叫 A，下一轮叫 B。CPU 还没收到「，我们」，只知道 A 最多产出四个词。B 预计还会验证三个新草稿。[异步调度器记下占位](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/async_scheduler.py#L18-L51)时要分开记这两个数。
+
+| 字段 | 数值 | 谁的事情 |
 |---|---|---|
-| GPU 的真实长度 | 5 + 2 个有效输出 | 7 |
-| GPU 的计算进度 | 4 + (4 个输入 − 2 个失效位置) | 6 |
-| CPU 的计算进度 | 调度时先从 4 推到 8，回收结果时减 2 | 6 |
+| `num_output_placeholders` | 4 | A 还没回来的输出，最多三枚接受词加一个 Bonus |
+| `spec_token_ids` | [-1,-1,-1] | B 计划验证三枚新草稿，ID 还未知 |
 
-[GPU 写回](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/input_batch.py#L617-L635)后，后续 Attention 按有效进度寻址。失效位置即使留着旧字节，也不属于可读的历史。普通拒绝无需逐个清零或立刻退还整块显存。
+为什么按最多四个算，结果却仍然正确？假设预算充足、请求继续生成，比较两种结局。
 
-## 别的请求会命中 70 的 KV 吗？
+| A 的结果 | 确定的词数 | 有效 KV 数 | B 要喂给主模型 |
+|---|---:|---:|---|
+| 三枚全对，另得 Bonus | 5+4=9 | 4+4=8 | 9−8+3=4 |
+| 只对一枚，另得「我们」 | 5+2=7 | 4+2=6 | 7−6+3=4 |
 
-本请求能写某个位置，和其他请求能通过前缀哈希找到它，是两件事。假设每块 4 个 token。
+每少接受一个词，文本和有效 KV 就一起短一个位置。两者始终差一个。CPU 能先算出[B 的计算量](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L824-L828)，但 [GPU 组装 B](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/model_runner.py#L1616-L1626) 仍要等 A 给出「我们」和新草稿。
 
-- [调度时](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/kv_cache_manager.py#L625-L638)，登记上限是 `min(4+4, 5) = 5`。三个未确认的草稿都在范围外。
-- [回收结果时](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L2494-L2517)，按修正后的进度扣掉仍在途的部分，上限到 6。新接受的 60 进入允许范围。
+### 如果在调试器里看到进度是 10
 
-两次都只有第一块完整。第二块只有 50、60 两个有效位置，不能靠这次错误的 70、80 凑满。换个例子，如果每块只有两个位置，60 恰好补齐一块，即使请求在本轮结束，回收时也能登记它。
+B 也已提交时，CPU 已经从 8 先推进到 12。A 回来[扣掉两个失效位置](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L2453-L2463)，得到 10。其中 4 个还属于 B，所以实际完成的是 6。输出占位也要从 8 减去这两个失效位置，再[结算两个真实输出](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L2955-L2958)，只剩 B 的 4 个。
 
-## A 还没回，CPU 怎么提前调度 B？
-
-把同一请求的连续两轮叫 A、B。假设每轮验三枚草稿，预算充足，请求继续生成。A 提交后，CPU 手上有两种不同的占位。
-
-| 字段 | 值 | 表示什么 |
-|---|---|---|
-| `num_output_placeholders` | 4 | A 最多返回 3 个接受词和 1 个额外输出 |
-| `spec_token_ids` | [-1,-1,-1] | B 计划验证的 3 枚新草稿 |
-
-[异步调度器记下占位](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/async_scheduler.py#L18-L51)后，[B 的计算量](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L824-L828)为 `5 个已知 + 3 个新草稿 + 4 个待定输出 − 8 个已安排位置 = 4`。若等 A 返回再算，则是 `7 + 3 − 6 = 4`。少接受两个，序列长度和有效 KV 长度一起减二，差值没变。
-
-B 提交后，CPU 的计算进度已到 12，占位共 8。A 返回时，[扣掉两个失效位置](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L2453-L2463)，进度变 10，占位剩 6。再[结算两个真实输出](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L2955-L2958)，占位剩 4，正好属于 B。进度 10 里还有 B 的 4 个在途位置，已完成的仍是 6。
-
-**能提前决定的是算几个。** [GPU 组装 B](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/model_runner.py#L1616-L1626) 仍要用 A 产生的 90 和新草稿。普通同步调度也可能[只回传草稿宽度](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/utils.py#L74-L121)，异步调度更进一步，连这一步也能提前按计划占位。需要校验结构化输出时，CPU 才要看真实草稿内容。
-
-若 A 命中 EOS，已提交的 B 可能白算。[Scheduler 跳过已结束请求的返回值](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L2415-L2424)。普通同流计算按顺序写显存，遇到能独立写 KV 的异步传输，vLLM 还会[推迟归还可能被写入的块](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L3267-L3283)。
+还有两个容易混淆的边界。普通同步调度也可能[只回传草稿宽度](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/utils.py#L74-L121)，只有需要文法校验等场景才需要真实草稿。若 A 选出 EOS，B 可能白算，[Scheduler 跳过已结束请求的返回值](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L2415-L2424)。正常同流写入有先后次序，异步 KV 传输可能独立写显存时，还要[推迟归还可能被写入的块](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/core/sched/scheduler.py#L3267-L3283)。
 
 ---
 

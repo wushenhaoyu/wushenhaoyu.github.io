@@ -9,6 +9,16 @@ description = '沿一个请求追踪 Q 的行号、KV 的物理地址，以及 T
 
 Q 按本轮 token 排列，KV 按历史缓存块存储。**一条 Q 怎么找到自己请求的 K/V？** 下面沿 Qwen3、Triton 后端的普通非量化 2D 路径，追踪一个输出向量。源码固定到 vLLM `8c17e469`。
 
+**先找三样东西。** 假设 B 这轮算五个新位置。跟着它的第二个新 token，也就是 B1，看看同一行数据在三张表里叫什么。
+
+| 要找什么 | 看哪里 | B1 的例子 |
+|---|---|---|
+| 本轮 Q 在哪 | `query_start_loc` 标出各请求在连续输入中的起点 | A 占前三行，B 从行 3 开始，B1 是行 4 |
+| 新的 K/V 要写到哪 | `slot_mapping` 为每个新位置给出写入槽 | B 已有 20 个词，B1 在位置 21。每块 16 个位置，第二块编号 2，写入槽为 2×16+5=37 |
+| 算 Attention 还要读谁 | B 的 `block_table=[7,2]` 配合可见长度 | 读块 7 的全部 16 个位置，再读块 2 的前 6 个 |
+
+所以本轮 Q 的行号 **4**、请求里的位置 **21**、写 KV 的槽号 **37** 指向同一个新词。下面先看模型如何拿到这些表，再看 Triton 如何用它们。
+
 ## 1. 模型初始化时确定谁来算
 
 [Qwen3Attention](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/model_executor/models/qwen3.py#L201) 先做 QKV 投影、Q/K 归一化和 RoPE，然后调用 `self.attn(q, k, v)`。这里的 `self.attn` 是 vLLM 的 `Attention` 对象。

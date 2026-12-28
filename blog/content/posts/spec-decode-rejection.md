@@ -9,53 +9,65 @@ description = '把 11 行隐藏状态压成 8 行预测，跟着 RejectionSample
 
 [1 并行验证](/posts/spec-decode-principles/) · [2 EAGLE-3](/posts/spec-decode-eagle/) · [3 DFlash 与 DSpark](/posts/spec-decode-dspark/) · [4 V2 主流程](/posts/spec-decode-vllm/) · **5 GPU 验证** · [6 KV 与调度](/posts/spec-decode-state/)
 
-**读 GPU 验证代码，先问两件事。哪一行预测这个候选？这一行属于哪个请求？** 两个索引分别回答这两个问题。
+**一行 logits 是一个位置对整个词表的打分。验证要做的第一件事，是把每个候选词放到预测它的那行分数旁边。**
 
-## 把三个请求放在同一个 batch
+## 先看单个请求，为什么要错开一格？
 
-A、B、C 各有 2、0、3 枚草稿。为了看出两套索引的差异，假设 B 正好完成四个 token 的 Prefill，只需最后一行预测首个输出。忽略 padding，行号从 0 开始。
+主模型读入「好 / ， / 适合 / 散步」，对应 ID 为 50、60、70、80。第一个词已确定，后三个是草稿。假设贪心选词。
 
-| 请求 | Target 输入 | 前向隐藏状态行 | 取哪些行算 logits | 压紧后的 logits 行 |
-|---|---|---|---|---|
-| A | 10, 11, 12 | 0～2 | 0, 1, 2 | 0～2 |
-| B | 20, 21, 22, 23 | 3～6 | 6 | 3 |
-| C | 50, 60, 70, 80 | 7～10 | 7, 8, 9, 10 | 4～7 |
+| 行号 | 本行输入 | 这一行要验证谁 | 主模型首选 |
+|---:|---|---|---|
+| 0 | 好 | ， | ， |
+| 1 | ， | 适合 | 我们 |
+| 2 | 适合 | 散步 | 散步 |
+| 3 | 散步 | 没有候选，全通过才用 | 。 |
 
-- `logits_indices = [0,1,2,6,7,8,9,10]`，从 11 行隐藏状态里[选出 8 行](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/model_runner.py#L1765-L1766)去做词表投影。
-- `cu_num_logits = [0,3,4,8]`，对每个请求的行数 3、1、4 做前缀和。C 占 `[4,8)`，B 只占 `[3,4)`。
+验证 70 要看第 1 行，因为「适合」的前一个词是逗号。第 1 行首次不一致，只留下第 0 行确认的逗号，再补第 1 行选的「我们」。后面两行不参与输出。
 
-**C 的 60 由哪行验证？** 压紧后的第 4 行（从 0 开始） 对应原始行 7，输入是 50。它预测下一个 token，正好验证 60。再往后，行 5 验 70，行 6 验 80，行 7 留给 Bonus。
+## 换成三个请求，这个逗号在哪一行？
 
-## 四个 Triton Kernel 怎么接起来？
+把上面的请求叫 C，在前面插入 A 和 B。A 有两枚草稿。B 没有草稿，刚好读完四个提示词，只需最后一行预测第一个输出。忽略填充，所有行号从 0 开始。
 
-只跟标准单链路径。假设 C 接受 60，在 70 处拒绝。
+| 请求 | 本轮输入 | 前向输出行 | 需要打分的行 |
+|---|---|---|---|
+| A | 10, 11, 12 | 0～2 | 0, 1, 2 |
+| B | 20, 21, 22, 23 | 3～6 | 6 |
+| C | 50, 60, 70, 80 | 7～10 | 7, 8, 9, 10 |
 
-| 源码入口 | 这一步做什么 |
+现在有 11 行隐藏状态。B 的前 3 行不参与选词，跳过它们，就剩下 8 行。GPU 用两个数组记录这件事。
+
+```text
+                        A       B       C
+logits_indices       [0,1,2,    6,    7,8,9,10]   从原张量取哪行
+取出后重新编号         0 1 2     3     4 5 6  7
+```
+
+**先取行。** 用 `logits_indices` [选出 8 行](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/model_runner.py#L1765-L1766)，再投影到词表。假设隐藏层宽度 H、词表大小 V，形状依次是 `[11,H] → [8,H] → [8,V]`。
+
+**再分请求。** 三个请求分别需要 3、1、4 行。从零开始依次加起来，得到 `cu_num_logits = [0,3,4,8]`。相邻两个数字给出每个请求的起点和终点，右端不包含。
+
+现在可以回答开头的问题。C 从第 4 行开始，预测逗号用第 4 行，**逗号自己作为输入**在第 5 行。这行在原张量中是 `logits_indices[5] = 8`，正好拿来验证「适合」。
+
+## 从一个请求的四行，怎么变成两个输出？
+
+看标准单链路径。把词表切成多块是为了让不同 GPU 程序并行处理同一行。判断接受时仍然要按请求找到第一处拒绝。
+
+| Triton 阶段 | 跟着 C 的第 5 行看 |
 |---|---|
-| [局部统计](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L218) | 词表分块，按采样模式准备最大值或指数和等统计量 |
-| [判断接受](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L520) | 找到连续接受的前缀，C 到 60 为止 |
-| [重新采样](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L827) | 在断点行选替代词，全部通过时改用 Bonus 行 |
-| [写入结果](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L1062-L1125) | 补上最后一个输出并把计数加一，得到 60、90 |
+| [局部统计](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L218) | 每个词表块先找局部最大值，概率路径还要统计指数和 |
+| [判断接受](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L520) | 汇总信息，确定第 4 行通过、第 5 行首次拒绝 |
+| [重新采样](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L827) | 贪心已有「我们」。概率路径才需要从剩余概率里抽替代词 |
+| [写入结果](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L1062-L1125) | 有效计数从 1 加到 2。贪心拒绝时词已写好，只需加计数 |
 
-**贪心拒绝**时，Target 的 argmax 已经写好。最后一步加完计数就可以返回。**概率拒绝**时，需要从 Target 比 Draft 多出来的那部分概率里抽一个词。
+如果 C 全部通过，就轮到第 7 行。这里没有对应草稿，直接用主模型选 Bonus。
 
-## 为什么会看到 LSE 和 Gumbel？
+## 概率路径为什么还要算 LSE？
 
-两套 logits 各有自己的归一化常数。以 Target 为例，`LSE = log(sum(exp(logits)))`，每个分数减去 LSE 就得到 log p。同理得到 log q。接受条件可以写成 `log(u) ≤ log p − log q`，其中 u 是 (0,1) 的均匀随机数。
+同一个词在两个模型里的原始分数不能直接相减。比如所有分数都加 10，选词概率根本没变。每行先算 `LSE = log(sum(exp(logits)))`，再用原始分数减 LSE，才得到能比较的对数概率。
 
-发生拒绝时，只保留 p 大于 q 的词。[残差采样代码](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L978-L1042)算出正残差的对数权重，加 Gumbel 噪声后取最大值。这样各词表块可以先找局部赢家，再比较各块赢家。全接受时最后一行没有对应的草稿，直接按 Target 分布选 Bonus。
+记主模型概率为 p、草稿概率为 q。抽一个 (0,1) 里的均匀随机数 u，用 `log(u) ≤ log p − log q` 判断接受。若拒绝，按第一篇推过的正残差补词。[残差采样代码](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py#L978-L1042)给各词的对数残差权重加 Gumbel 噪声，各块各选一个赢家，最后比较赢家。
 
-## 从 8 行预测回到 3 个请求
-
-假设 A 全接受，B 采到首个输出，C 仍在 70 处拒绝。忽略停止条件。
-
-| 请求 | 有效输出 | num_sampled | num_rejected |
-|---|---|---:|---:|
-| A | 11、12、Bonus | 3 | 0 |
-| B | 首个输出 | 1 | 0 |
-| C | 60、90 | 2 | 2 |
-
-C 的拒绝数包括 70 和随后失效的 80。对这里三个请求，[拒绝数](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/input_batch.py#L536-L542)都等于预测行数减有效输出数。B 虽然没有草稿，也能和另外两个请求共用验证入口。若 B 还没完成 Prefill，就不能用这个例子里的首个输出规则。
+回到 C。四行里实际输出了两个词，所以[拒绝数](https://github.com/vllm-project/vllm/blob/8c17e4692a7cf393e3d1dacf6404fa4d48d993a1/vllm/v1/worker/gpu/input_batch.py#L536-L542)是 4 − 2 = 2。它包括首次猜错的「适合」和受牵连的「散步」。下一篇就用这个 2 修正 KV 长度。
 
 ---
 
