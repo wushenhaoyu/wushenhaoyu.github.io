@@ -1,0 +1,205 @@
+<!doctype html><html lang=zh-CN dir=ltr><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><meta name=description content="从 Qwen3 的 QKV、o_proj、Embedding 和 LM Head 出发，串起 vLLM 中 TP 权重切分、通信与 PP stage 执行。"><title>vLLM 并行推理源码主线｜TP 如何切权重，PP 如何传 hidden states</title><link rel=canonical href=https://wushenhaoyu.github.io/posts/vllm-tp-pp-source-walkthrough/><link rel=stylesheet href=/scss/style.min.3fcd5c6784b383050c658293c236494c63ad574f343e490b6dd1a8545c4cc58d.css><meta property='og:title' content="vLLM 并行推理源码主线｜TP 如何切权重，PP 如何传 hidden states"><meta property='og:description' content="从 Qwen3 的 QKV、o_proj、Embedding 和 LM Head 出发，串起 vLLM 中 TP 权重切分、通信与 PP stage 执行。"><meta property='og:url' content='https://wushenhaoyu.github.io/posts/vllm-tp-pp-source-walkthrough/'><meta property='og:site_name' content='浩宇的 Infra 笔记'><meta property='og:type' content='article'><meta property='article:section' content='Posts'><meta property='article:tag' content='vLLM'><meta property='article:tag' content='张量并行'><meta property='article:tag' content='流水并行'><meta property='article:tag' content='并行计算'><meta property='article:published_time' content='2026-12-29T18:00:00+08:00'><meta property='article:modified_time' content='2026-12-29T18:00:00+08:00'><meta name=twitter:title content="vLLM 并行推理源码主线｜TP 如何切权重，PP 如何传 hidden states"><meta name=twitter:description content="从 Qwen3 的 QKV、o_proj、Embedding 和 LM Head 出发，串起 vLLM 中 TP 权重切分、通信与 PP stage 执行。"><link rel="shortcut icon" href=/favicon.svg></head><body class=article-page><script>(function(){const e="StackColorScheme";localStorage.getItem(e)||localStorage.setItem(e,"light")})()</script><script>(function(){const t="StackColorScheme",e=localStorage.getItem(t),n=window.matchMedia("(prefers-color-scheme: dark)").matches===!0;e=="dark"||e==="auto"&&n?document.documentElement.dataset.scheme="dark":document.documentElement.dataset.scheme="light"})()</script><div class="container main-container flex on-phone--column extended"><aside class="sidebar left-sidebar sticky"><button class="hamburger hamburger--spin" type=button id=toggle-menu aria-label=切换菜单>
+<span class=hamburger-box><span class=hamburger-inner></span></span></button><header><figure class=site-avatar><a href=/><img src=/img/avatar.svg width height class=site-logo loading=lazy alt=Avatar>
+</a><span class=emoji>🌿</span></figure><div class=site-meta><h1 class=site-name><a href=/>浩宇的 Infra 笔记</a></h1><h2 class=site-description>AI Infra 博士生。学一点，记一点，给未来的自己留个查找的地方。</h2></div></header><ol class=menu-social><li><a href=https://github.com/wushenhaoyu target=_blank title=GitHub rel=me><svg class="icon icon-tabler icon-tabler-brand-github" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6.0 00-1.3-3.2 4.2 4.2.0 00-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3.0 00-6.2.0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2.0 00-.1 3.2A4.6 4.6.0 004 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg></a></li></ol><ol class=menu id=main-menu><li><a href=/><svg class="icon icon-tabler icon-tabler-home" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><polyline points="5 12 3 12 12 3 21 12 19 12"/><path d="M5 12v7a2 2 0 002 2h10a2 2 0 002-2v-7"/><path d="M9 21v-6a2 2 0 012-2h2a2 2 0 012 2v6"/></svg>
+<span>首页</span></a></li><li><a href=/categories/><svg class="icon icon-tabler icon-tabler-archive" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><rect x="3" y="4" width="18" height="4" rx="2"/><path d="M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8"/><line x1="10" y1="12" x2="14" y2="12"/></svg>
+<span>分类</span></a></li><li><a href=/archives/><svg class="icon icon-tabler icon-tabler-tag" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><path d="M11 3l9 9a1.5 1.5.0 010 2l-6 6a1.5 1.5.0 01-2 0L3 11V7a4 4 0 014-4h4"/><circle cx="9" cy="9" r="2"/></svg>
+<span>归档</span></a></li><li><a href=/search/><svg class="icon icon-tabler icon-tabler-search" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><circle cx="10" cy="10" r="7"/><line x1="21" y1="21" x2="15" y2="15"/></svg>
+<span>搜索</span></a></li><li><a href=/about/><svg class="icon icon-tabler icon-tabler-user" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><circle cx="12" cy="7" r="4"/><path d="M6 21v-2a4 4 0 014-4h4a4 4 0 014 4v2"/></svg>
+<span>关于</span></a></li><li class=menu-bottom-section><ol class=menu><li id=dark-mode-toggle><svg class="icon icon-tabler icon-tabler-toggle-left" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><circle cx="8" cy="12" r="2"/><rect x="2" y="6" width="20" height="12" rx="6"/></svg>
+<svg class="icon icon-tabler icon-tabler-toggle-right" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><circle cx="16" cy="12" r="2"/><rect x="2" y="6" width="20" height="12" rx="6"/></svg>
+<span>暗色模式</span></li></ol></li></ol></aside><aside class="sidebar right-sidebar sticky"><section class="widget archives"><div class=widget-icon><svg class="icon icon-tabler icon-tabler-hash" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><line x1="5" y1="9" x2="19" y2="9"/><line x1="5" y1="15" x2="19" y2="15"/><line x1="11" y1="4" x2="7" y2="20"/><line x1="17" y1="4" x2="13" y2="20"/></svg></div><h2 class="widget-title section-title">目录</h2><div class=widget--toc><nav class=toc-nav id=TableOfContents><ul><li><a href=#一先区分-tp-和-pp>一、先区分 TP 和 PP</a></li><li><a href=#二tp-的入口是并行层>二、TP 的入口是并行层</a></li><li><a href=#三qkv-是-column-parallel-的特殊版本>三、QKV 是 Column Parallel 的特殊版本</a></li><li><a href=#四qkv-forward-只产生本-rank-的结果>四、QKV forward 只产生本 rank 的结果</a></li><li><a href=#五o_proj-是-row-parallel-的通信收口>五、o_proj 是 Row Parallel 的通信收口</a></li><li><a href=#六embedding-和-lm-head-也属于-tp>六、Embedding 和 LM Head 也属于 TP</a><ul><li><a href=#61-vocabparallelembedding>6.1 VocabParallelEmbedding</a></li><li><a href=#62-parallellmhead>6.2 ParallelLMHead</a></li></ul></li><li><a href=#七pp-从哪里开始>七、PP 从哪里开始</a></li><li><a href=#八pp-如何嵌入-execute_model>八、PP 如何嵌入 execute_model</a></li><li><a href=#九enginecoreexecutor-和-worker-的关系>九、EngineCore、Executor 和 Worker 的关系</a></li><li><a href=#十最后的记忆框架>十、最后的记忆框架</a></li></ul></nav></div></section></aside><main class="main full-width"><article class=main-article><header class=article-header><div class=article-details><header class=article-category><a href=/categories/distributed/ style=background-color:#dabeef;color:#2a0f3d>分布式并行</a></header><div class=article-title-wrapper><h2 class=article-title><a href=/posts/vllm-tp-pp-source-walkthrough/>vLLM 并行推理源码主线｜TP 如何切权重，PP 如何传 hidden states</a></h2><h3 class=article-subtitle>从 Qwen3 的 QKV、o_proj、Embedding 和 LM Head 出发，串起 vLLM 中 TP 权重切分、通信与 PP stage 执行。</h3></div><footer class=article-meta><div class=inline-meta><svg class="icon icon-tabler icon-tabler-calendar-time" width="56" height="56" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><path d="M11.795 21H5a2 2 0 01-2-2V7a2 2 0 012-2h12a2 2 0 012 2v4"/><circle cx="18" cy="18" r="4"/><path d="M15 3v4"/><path d="M7 3v4"/><path d="M3 11h16"/><path d="M18 16.496V18l1 1"/></svg>
+<time class=article-time--published datetime=2026-12-29T18:00:00+08:00>2026 年 12 月 29 日</time>
+<svg class="icon icon-tabler icon-tabler-clock" width="24" height="24" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z"/><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+<time class=article-time--reading>阅读时长: 5 分钟</time></div></footer></div></header><aside class=article-toc><details><summary><div class=article-toc-title><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-chevron-right"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M9 6l6 6-6 6"/></svg>
+<span>目录</span></div></summary><nav class=toc-nav><ul><li><a href=#一先区分-tp-和-pp>一、先区分 TP 和 PP</a></li><li><a href=#二tp-的入口是并行层>二、TP 的入口是并行层</a></li><li><a href=#三qkv-是-column-parallel-的特殊版本>三、QKV 是 Column Parallel 的特殊版本</a></li><li><a href=#四qkv-forward-只产生本-rank-的结果>四、QKV forward 只产生本 rank 的结果</a></li><li><a href=#五o_proj-是-row-parallel-的通信收口>五、o_proj 是 Row Parallel 的通信收口</a></li><li><a href=#六embedding-和-lm-head-也属于-tp>六、Embedding 和 LM Head 也属于 TP</a><ul><li><a href=#61-vocabparallelembedding>6.1 VocabParallelEmbedding</a></li><li><a href=#62-parallellmhead>6.2 ParallelLMHead</a></li></ul></li><li><a href=#七pp-从哪里开始>七、PP 从哪里开始</a></li><li><a href=#八pp-如何嵌入-execute_model>八、PP 如何嵌入 execute_model</a></li><li><a href=#九enginecoreexecutor-和-worker-的关系>九、EngineCore、Executor 和 Worker 的关系</a></li><li><a href=#十最后的记忆框架>十、最后的记忆框架</a></li></ul></nav></details></aside><section class=article-content><p>这篇记录 vLLM 中张量并行（TP）和流水并行（PP）的主线。重点是看清楚两件事：一份模型的权重怎样落到不同 GPU 上，以及不同 Pipeline Stage 怎样把中间 hidden states 传下去。</p><h2 id=一先区分-tp-和-pp><a href=#%e4%b8%80%e5%85%88%e5%8c%ba%e5%88%86-tp-%e5%92%8c-pp class=header-anchor></a>一、先区分 TP 和 PP</h2><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>TP：同一层由多张 GPU 一起计算
+</span></span><span class=line><span class=cl>PP：不同 Transformer 层交给不同 GPU stage
+</span></span></code></pre></div><p>假设有 4 个 rank，配置为 <code>TP=2、PP=2</code>。可以把它画成：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>TP group 0: rank 0 ↔ rank 1
+</span></span><span class=line><span class=cl>TP group 1: rank 2 ↔ rank 3
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>PP group 0: rank 0 → rank 2
+</span></span><span class=line><span class=cl>PP group 1: rank 1 → rank 3
+</span></span></code></pre></div><p>TP 组负责层内的矩阵切分和通信。PP 组负责层与层之间的 hidden states 传递。</p><h2 id=二tp-的入口是并行层><a href=#%e4%ba%8ctp-%e7%9a%84%e5%85%a5%e5%8f%a3%e6%98%af%e5%b9%b6%e8%a1%8c%e5%b1%82 class=header-anchor></a>二、TP 的入口是并行层</h2><p>Qwen3 的模型代码不会手写每一行切片代码，而是创建 vLLM 的并行层。例如在 <a class=link href=https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/qwen3.py target=_blank rel=noopener>Qwen3Attention</a> 中：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-python data-lang=python><span class=line><span class=cl><span class=bp>self</span><span class=o>.</span><span class=n>qkv_proj</span> <span class=o>=</span> <span class=n>QKVParallelLinear</span><span class=p>(</span>
+</span></span><span class=line><span class=cl>    <span class=n>hidden_size</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=bp>self</span><span class=o>.</span><span class=n>head_dim</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=bp>self</span><span class=o>.</span><span class=n>total_num_heads</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=bp>self</span><span class=o>.</span><span class=n>total_num_kv_heads</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=n>bias</span><span class=o>=</span><span class=n>qkv_bias</span><span class=p>,</span>
+</span></span><span class=line><span class=cl><span class=p>)</span>
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl><span class=bp>self</span><span class=o>.</span><span class=n>o_proj</span> <span class=o>=</span> <span class=n>RowParallelLinear</span><span class=p>(</span>
+</span></span><span class=line><span class=cl>    <span class=bp>self</span><span class=o>.</span><span class=n>total_num_heads</span> <span class=o>*</span> <span class=bp>self</span><span class=o>.</span><span class=n>head_dim</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=n>hidden_size</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=n>bias</span><span class=o>=</span><span class=kc>False</span><span class=p>,</span>
+</span></span><span class=line><span class=cl><span class=p>)</span>
+</span></span></code></pre></div><p>传入的仍是完整模型配置。并行层内部读取当前 TP rank 和 TP size，再计算本 rank 的局部形状。</p><h2 id=三qkv-是-column-parallel-的特殊版本><a href=#%e4%b8%89qkv-%e6%98%af-column-parallel-%e7%9a%84%e7%89%b9%e6%ae%8a%e7%89%88%e6%9c%ac class=header-anchor></a>三、QKV 是 Column Parallel 的特殊版本</h2><p><code>QKVParallelLinear</code> 继承自 <code>StackedColumnParallelLinear</code>，最终属于 Column Parallel 体系。它沿输出维度切分，并且把 Q、K、V 放在一个 fused 参数中。</p><p>以 Qwen3 为例，假设：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>Q head = 32
+</span></span><span class=line><span class=cl>KV head = 8
+</span></span><span class=line><span class=cl>head_dim = 128
+</span></span><span class=line><span class=cl>TP = 2
+</span></span></code></pre></div><p>每张卡负责：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>Q: 16 × 128 = 2048
+</span></span><span class=line><span class=cl>K:  4 × 128 =  512
+</span></span><span class=line><span class=cl>V:  4 × 128 =  512
+</span></span></code></pre></div><p>本地参数的逻辑布局是：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>[ Q_local | K_local | V_local ]
+</span></span><span class=line><span class=cl>[   2048  |   512   |   512   ]
+</span></span></code></pre></div><p>源码中的 <code>_get_shard_offset_mapping()</code> 记录这三个区域在本地参数中的起点：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-python data-lang=python><span class=line><span class=cl><span class=n>q_offset</span> <span class=o>=</span> <span class=mi>0</span>
+</span></span><span class=line><span class=cl><span class=n>k_offset</span> <span class=o>=</span> <span class=n>num_heads</span> <span class=o>*</span> <span class=n>head_size</span>
+</span></span><span class=line><span class=cl><span class=n>v_offset</span> <span class=o>=</span> <span class=p>(</span><span class=n>num_heads</span> <span class=o>+</span> <span class=n>num_kv_heads</span><span class=p>)</span> <span class=o>*</span> <span class=n>head_size</span>
+</span></span></code></pre></div><p>这里的偏移是<strong>写入当前 GPU 本地参数的位置</strong>。</p><p>加载权重时，<code>weight_loader()</code> 还会根据 <code>tp_rank</code> 计算从 checkpoint 的哪里读取。两个位置要区分：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>loaded_weight.narrow(...)
+</span></span><span class=line><span class=cl>    从 checkpoint 取当前 rank 的分片
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>param_data.narrow(...)
+</span></span><span class=line><span class=cl>    定位本地 fused 参数中的 Q、K 或 V 区域
+</span></span></code></pre></div><p>所以 checkpoint 即使保存为分开的：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>q_proj.weight
+</span></span><span class=line><span class=cl>k_proj.weight
+</span></span><span class=line><span class=cl>v_proj.weight
+</span></span></code></pre></div><p>也可以被分别写进本地的：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>qkv_proj.weight = [Q_local | K_local | V_local]
+</span></span></code></pre></div><p>如果 checkpoint 自己已经是 fused QKV，vLLM 会先按全局 Q、K、V 边界拆出三段，再进行 rank 分片。</p><h2 id=四qkv-forward-只产生本-rank-的结果><a href=#%e5%9b%9bqkv-forward-%e5%8f%aa%e4%ba%a7%e7%94%9f%e6%9c%ac-rank-%e7%9a%84%e7%bb%93%e6%9e%9c class=header-anchor></a>四、QKV forward 只产生本 rank 的结果</h2><p>Qwen3 中调用：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-python data-lang=python><span class=line><span class=cl><span class=n>qkv</span><span class=p>,</span> <span class=n>_</span> <span class=o>=</span> <span class=bp>self</span><span class=o>.</span><span class=n>qkv_proj</span><span class=p>(</span><span class=n>hidden_states</span><span class=p>)</span>
+</span></span></code></pre></div><p><code>QKVParallelLinear</code> 复用 <code>ColumnParallelLinear.forward()</code>。每张卡使用自己的本地权重：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>GPU0: hidden_states × [Wq_0 | Wk_0 | Wv_0]
+</span></span><span class=line><span class=cl>GPU1: hidden_states × [Wq_1 | Wk_1 | Wv_1]
+</span></span></code></pre></div><p>由于这里 <code>gather_output=False</code>，不会立即 AllGather。每张卡得到自己的本地 QKV：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>qkv_local: [Q_local | K_local | V_local]
+</span></span></code></pre></div><p>随后 Qwen3 按本地尺寸拆开：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-python data-lang=python><span class=line><span class=cl><span class=n>q</span><span class=p>,</span> <span class=n>k</span><span class=p>,</span> <span class=n>v</span> <span class=o>=</span> <span class=n>qkv</span><span class=o>.</span><span class=n>split</span><span class=p>(</span>
+</span></span><span class=line><span class=cl>    <span class=p>[</span><span class=bp>self</span><span class=o>.</span><span class=n>q_size</span><span class=p>,</span> <span class=bp>self</span><span class=o>.</span><span class=n>kv_size</span><span class=p>,</span> <span class=bp>self</span><span class=o>.</span><span class=n>kv_size</span><span class=p>],</span>
+</span></span><span class=line><span class=cl>    <span class=n>dim</span><span class=o>=-</span><span class=mi>1</span><span class=p>,</span>
+</span></span><span class=line><span class=cl><span class=p>)</span>
+</span></span></code></pre></div><p>Attention 使用本 rank 的 Q、K、V。KV Cache 和 attention kernel 的细节属于另一条主线，这里只需知道它们消费的是本地 head。</p><h2 id=五o_proj-是-row-parallel-的通信收口><a href=#%e4%ba%94o_proj-%e6%98%af-row-parallel-%e7%9a%84%e9%80%9a%e4%bf%a1%e6%94%b6%e5%8f%a3 class=header-anchor></a>五、o_proj 是 Row Parallel 的通信收口</h2><p>Attention 之后，每张卡只有自己负责的 head 输出：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>GPU0: X0 [num_tokens, 2048]
+</span></span><span class=line><span class=cl>GPU1: X1 [num_tokens, 2048]
+</span></span></code></pre></div><p><code>o_proj</code> 的完整输入维度是 4096，Row Parallel 会沿输入维度切权重：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>GPU0: W0 [2048, 4096]
+</span></span><span class=line><span class=cl>GPU1: W1 [2048, 4096]
+</span></span></code></pre></div><p>本地计算：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>Y0 = X0 × W0
+</span></span><span class=line><span class=cl>Y1 = X1 × W1
+</span></span></code></pre></div><p>源码在 <a class=link href=https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/linear.py target=_blank rel=noopener>RowParallelLinear.forward()</a> 中：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-python data-lang=python><span class=line><span class=cl><span class=n>output_parallel</span> <span class=o>=</span> <span class=n>apply_flattened</span><span class=p>(</span>
+</span></span><span class=line><span class=cl>    <span class=n>apply</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=n>input_parallel</span><span class=p>,</span>
+</span></span><span class=line><span class=cl><span class=p>)</span>
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl><span class=k>if</span> <span class=bp>self</span><span class=o>.</span><span class=n>reduce_results</span> <span class=ow>and</span> <span class=bp>self</span><span class=o>.</span><span class=n>tp_size</span> <span class=o>&gt;</span> <span class=mi>1</span><span class=p>:</span>
+</span></span><span class=line><span class=cl>    <span class=n>output</span> <span class=o>=</span> <span class=n>tensor_model_parallel_all_reduce</span><span class=p>(</span>
+</span></span><span class=line><span class=cl>        <span class=n>output_parallel</span>
+</span></span><span class=line><span class=cl>    <span class=p>)</span>
+</span></span></code></pre></div><p>AllReduce 做的是：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>Y = Y0 + Y1
+</span></span></code></pre></div><p>所以 Attention 这一段可以记成：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>QKV Column Parallel
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>本地 Q/K/V Attention
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>o_proj Row Parallel
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>AllReduce
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>完整 hidden state
+</span></span></code></pre></div><h2 id=六embedding-和-lm-head-也属于-tp><a href=#%e5%85%adembedding-%e5%92%8c-lm-head-%e4%b9%9f%e5%b1%9e%e4%ba%8e-tp class=header-anchor></a>六、Embedding 和 LM Head 也属于 TP</h2><h3 id=61-vocabparallelembedding><a href=#61-vocabparallelembedding class=header-anchor></a>6.1 VocabParallelEmbedding</h3><p>Embedding 权重形状是：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>[vocab_size, hidden_size]
+</span></span></code></pre></div><p>它沿词表行切分，而不是沿 hidden 维切分：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>GPU0: token 0 ~ token V/2
+</span></span><span class=line><span class=cl>GPU1: token V/2 ~ token V
+</span></span></code></pre></div><p>每张卡只查自己的词表分片，不属于本卡的 token 输出置零，最后做 AllReduce：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>GPU0: [E2, 0, E4]
+</span></span><span class=line><span class=cl>GPU1: [0, E8, 0]
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>AllReduce:
+</span></span><span class=line><span class=cl>[E2, E8, E4]
+</span></span></code></pre></div><p>相关源码是 <a class=link href=https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/vocab_parallel_embedding.py target=_blank rel=noopener><code>VocabParallelEmbedding</code></a>。<code>_get_indices()</code> 在模型初始化阶段计算每个 rank 的 token 范围，<code>forward()</code> 在每次请求时复用这个范围。</p><h3 id=62-parallellmhead><a href=#62-parallellmhead class=header-anchor></a>6.2 ParallelLMHead</h3><p><code>ParallelLMHead</code> 继承 <code>VocabParallelEmbedding</code>，但用途相反：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>Embedding：token id → hidden vector
+</span></span><span class=line><span class=cl>LM Head：hidden vector → vocab logits
+</span></span></code></pre></div><p>每张卡用本地词表权重计算：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>local_logits0: [num_tokens, vocab_size / TP]
+</span></span><span class=line><span class=cl>local_logits1: [num_tokens, vocab_size / TP]
+</span></span></code></pre></div><p>普通路径会在 logits processor 中汇总完整 logits。特定优化路径可以保留 local logits，在每张卡本地先做 argmax 或 top-k，只交换少量候选。</p><h2 id=七pp-从哪里开始><a href=#%e4%b8%83pp-%e4%bb%8e%e5%93%aa%e9%87%8c%e5%bc%80%e5%a7%8b class=header-anchor></a>七、PP 从哪里开始</h2><p>Qwen3 使用 <code>make_layers()</code> 创建 decoder layers：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-python data-lang=python><span class=line><span class=cl><span class=bp>self</span><span class=o>.</span><span class=n>start_layer</span><span class=p>,</span> <span class=bp>self</span><span class=o>.</span><span class=n>end_layer</span><span class=p>,</span> <span class=bp>self</span><span class=o>.</span><span class=n>layers</span> <span class=o>=</span> <span class=n>make_layers</span><span class=p>(</span>
+</span></span><span class=line><span class=cl>    <span class=n>config</span><span class=o>.</span><span class=n>num_hidden_layers</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=k>lambda</span> <span class=n>prefix</span><span class=p>:</span> <span class=bp>self</span><span class=o>.</span><span class=n>decoder_layer_type</span><span class=p>(</span><span class=o>...</span><span class=p>),</span>
+</span></span><span class=line><span class=cl>    <span class=n>prefix</span><span class=o>=</span><span class=sa>f</span><span class=s2>&#34;</span><span class=si>{</span><span class=n>prefix</span><span class=si>}</span><span class=s2>.layers&#34;</span><span class=p>,</span>
+</span></span><span class=line><span class=cl><span class=p>)</span>
+</span></span></code></pre></div><p><code>make_layers()</code> 根据当前 PP rank 和 PP size 计算层范围。因此每个 stage 的 <code>self.layers</code> 只包含本 stage 负责的层。</p><p>例如 28 层、PP=2：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>rank 0: layers 0 ~ 13
+</span></span><span class=line><span class=cl>rank 1: layers 14 ~ 27
+</span></span></code></pre></div><h2 id=八pp-如何嵌入-execute_model><a href=#%e5%85%abpp-%e5%a6%82%e4%bd%95%e5%b5%8c%e5%85%a5-execute_model class=header-anchor></a>八、PP 如何嵌入 execute_model</h2><p>真正的 PP 接收和发送在 <code>GPUWorker.execute_model()</code> 中，而不是 <code>GPUModelRunner</code> 自己包办全部通信。</p><p>源码入口是 <a class=link href=https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu_worker.py target=_blank rel=noopener><code>gpu_worker.py</code></a>：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-python data-lang=python><span class=line><span class=cl><span class=k>if</span> <span class=n>forward_pass</span> <span class=ow>and</span> <span class=ow>not</span> <span class=n>get_pp_group</span><span class=p>()</span><span class=o>.</span><span class=n>is_first_rank</span><span class=p>:</span>
+</span></span><span class=line><span class=cl>    <span class=n>intermediate_tensors</span> <span class=o>=</span> <span class=n>get_pp_group</span><span class=p>()</span><span class=o>.</span><span class=n>irecv_tensor_dict</span><span class=p>(</span><span class=o>...</span><span class=p>)</span>
+</span></span></code></pre></div><p>非 first rank 先接收前一个 stage 的中间 Tensor。随后所有 rank 都调用：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-python data-lang=python><span class=line><span class=cl><span class=n>output</span> <span class=o>=</span> <span class=bp>self</span><span class=o>.</span><span class=n>model_runner</span><span class=o>.</span><span class=n>execute_model</span><span class=p>(</span>
+</span></span><span class=line><span class=cl>    <span class=n>scheduler_output</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=n>intermediate_tensors</span><span class=p>,</span>
+</span></span><span class=line><span class=cl><span class=p>)</span>
+</span></span></code></pre></div><p>非 last rank 执行完本地层后得到 <code>IntermediateTensors</code>，再发送给下一个 stage：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-python data-lang=python><span class=line><span class=cl><span class=n>handles</span> <span class=o>=</span> <span class=n>get_pp_group</span><span class=p>()</span><span class=o>.</span><span class=n>isend_tensor_dict</span><span class=p>(</span>
+</span></span><span class=line><span class=cl>    <span class=n>output</span><span class=o>.</span><span class=n>tensors</span><span class=p>,</span>
+</span></span><span class=line><span class=cl>    <span class=n>all_gather_group</span><span class=o>=</span><span class=n>get_tp_group</span><span class=p>(),</span>
+</span></span><span class=line><span class=cl><span class=p>)</span>
+</span></span></code></pre></div><p>last rank 不再发送中间 Tensor，而是返回最终的 <code>ModelRunnerOutput</code>。</p><p>PP=2 时，一次 batch 的流程是：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>rank 0:
+</span></span><span class=line><span class=cl>    输入 → layers 0~13 → send hidden states
+</span></span><span class=line><span class=cl>                              ↓
+</span></span><span class=line><span class=cl>rank 1:
+</span></span><span class=line><span class=cl>    recv hidden states → layers 14~27 → norm → LM Head → output
+</span></span></code></pre></div><p>连续多个 batch 时，rank 0 可以继续提交后续 batch，rank 1 处理已经收到的前一个 batch。这样才能形成流水。只有一个 batch 时，rank 1 必须等 rank 0 发送完成，这部分等待就是 pipeline bubble 的来源。</p><h2 id=九enginecoreexecutor-和-worker-的关系><a href=#%e4%b9%9denginecoreexecutor-%e5%92%8c-worker-%e7%9a%84%e5%85%b3%e7%b3%bb class=header-anchor></a>九、EngineCore、Executor 和 Worker 的关系</h2><p>PP 的执行还要经过 Executor。三者职责不同：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>EngineCore
+</span></span><span class=line><span class=cl>    负责调度，并等待最终输出
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>MultiprocExecutor
+</span></span><span class=line><span class=cl>    负责把 RPC 发给多个 Worker 进程
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>WorkerProc
+</span></span><span class=line><span class=cl>    从 rpc_broadcast_mq 取任务
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>GPUWorker
+</span></span><span class=line><span class=cl>    执行 PP 接收、ModelRunner、PP 发送
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>GPUModelRunner
+</span></span><span class=line><span class=cl>    执行当前 stage 的模型层
+</span></span></code></pre></div><p>一次 <code>execute_model()</code> 的源码主线：</p><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>EngineCore.step()
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>MultiprocExecutor.execute_model(non_block=True)
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>collective_rpc()
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>rpc_broadcast_mq.enqueue()
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>WorkerProc.worker_busy_loop()
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>rpc_broadcast_mq.dequeue()
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>_execute_worker_rpc()
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>GPUWorker.execute_model()
+</span></span><span class=line><span class=cl>    ├── PP recv
+</span></span><span class=line><span class=cl>    ├── GPUModelRunner.execute_model()
+</span></span><span class=line><span class=cl>    └── PP send
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>last PP rank 写入 response queue
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>FutureWrapper.result()
+</span></span><span class=line><span class=cl>    ↓
+</span></span><span class=line><span class=cl>EngineCore 得到 ModelRunnerOutput
+</span></span></code></pre></div><p>这里的 Future 在 Worker 开始执行前就创建了。它保存的是如何从 response queue 取结果的函数。Worker 完成后把结果写入 response queue，<code>FutureWrapper.result()</code> 再取出结果并调用 <code>set_result()</code>。</p><h2 id=十最后的记忆框架><a href=#%e5%8d%81%e6%9c%80%e5%90%8e%e7%9a%84%e8%ae%b0%e5%bf%86%e6%a1%86%e6%9e%b6 class=header-anchor></a>十、最后的记忆框架</h2><div class=highlight><pre tabindex=0 class=chroma><code class=language-text data-lang=text><span class=line><span class=cl>TP 看一层内部：
+</span></span><span class=line><span class=cl>    权重怎么切
+</span></span><span class=line><span class=cl>    每卡怎么算
+</span></span><span class=line><span class=cl>    在哪里 AllReduce / AllGather
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>PP 看层之间：
+</span></span><span class=line><span class=cl>    每个 stage 有哪些层
+</span></span><span class=line><span class=cl>    hidden states 怎么传
+</span></span><span class=line><span class=cl>    谁接收、谁发送、谁输出
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>Qwen3 Attention：
+</span></span><span class=line><span class=cl>    QKVParallelLinear → 本地 Q/K/V
+</span></span><span class=line><span class=cl>    Attention          → 本地 head 计算
+</span></span><span class=line><span class=cl>    RowParallel o_proj → AllReduce
+</span></span><span class=line><span class=cl>
+</span></span><span class=line><span class=cl>完整执行：
+</span></span><span class=line><span class=cl>    EngineCore → Executor → Worker → ModelRunner
+</span></span></code></pre></div></section><footer class="article-meta article-footer"><section class=article-tags><a href=/tags/vllm/>VLLM</a>
+<a href=/tags/%E5%BC%A0%E9%87%8F%E5%B9%B6%E8%A1%8C/>张量并行</a>
+<a href=/tags/%E6%B5%81%E6%B0%B4%E5%B9%B6%E8%A1%8C/>流水并行</a>
+<a href=/tags/%E5%B9%B6%E8%A1%8C%E8%AE%A1%E7%AE%97/>并行计算</a></section></footer><link rel=stylesheet href=https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css integrity=sha384-n8MVd4RsNIU0tAv4ct0nTaAbDJwPJzDEaqSD1odI+WdtXRGWt2kTvGFasHpSy3SV crossorigin=anonymous><script src=https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js integrity=sha384-XjKyOOlGwcjNTAIQHIpgOno0Hl1YQqzUOEleOLALmuqehneUG+vnGctmUb0ZY0l8 crossorigin=anonymous defer></script><script src=https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js integrity=sha384-+VBxd3r6XgURycqtZ117nYw44OOcIax56Z4dCRWbxyPt0Koah1uHoK0o4+/RRE05 crossorigin=anonymous defer></script><script>window.addEventListener("DOMContentLoaded",()=>{const e=[".main-article",".widget--toc"];e.forEach(e=>{const t=document.querySelector(e);t&&renderMathInElement(t,{delimiters:[{left:"$$",right:"$$",display:!0},{left:"$",right:"$",display:!1},{left:"\\(",right:"\\)",display:!1},{left:"\\[",right:"\\]",display:!0}],ignoredClasses:["gist"]})})})</script></article><aside><h2 class=section-title>相关文章</h2><div class=subsection-list><div class=article-list--tile><article><a href=/posts/vllm-dp-architecture/><div class=article-details><h2 class=article-title>vLLM 数据并行 01｜8 张 GPU，为什么只有 4 个 Scheduler？</h2></div></a></article><article><a href=/posts/vllm-dp-wave/><div class=article-details><h2 class=article-title>vLLM 数据并行 02｜没有用户请求的 GPU，为什么还在跑？</h2></div></a></article><article><a href=/posts/vllm-dp-routing/><div class=article-details><h2 class=article-title>vLLM 数据并行 03｜100 个请求同时到达，前端怎么选副本？</h2></div></a></article><article><a href=/posts/spec-decode-vllm/><div class=article-details><h2 class=article-title>投机解码 04｜跟一轮 vLLM 推理，从验证到下一轮草稿</h2></div></a></article><article><a href=/posts/vllm-offloading-connector/><div class=article-details><h2 class=article-title>vLLM OffloadingConnector：显存里的 KV 被淘汰后，怎么从 CPU 找回来？</h2></div></a></article></div></div></aside><footer class=site-footer><section class=copyright>&copy;
+2026 浩宇的 Infra 笔记</section><section class=powerby>使用 <a href=https://gohugo.io/ target=_blank rel=noopener>Hugo</a> 构建<br>主题 <b><a href=https://github.com/CaiJimmy/hugo-theme-stack target=_blank rel=noopener data-version=4.0.4>Stack</a></b> 由 <a href=https://jimmycai.com target=_blank rel=noopener>Jimmy</a> 设计</section></footer><script type=module>
+    import gallery from '\/ts\/gallery.js';
+
+    const articleContent = document.querySelector('.article-content');
+    const shouldLoad = articleContent && (articleContent.querySelectorAll('figure').length > 0 || articleContent.querySelectorAll('img.gallery-image').length > 0);
+    
+    if (shouldLoad) {
+        gallery(articleContent);
+
+        const PhotoSwipeLightbox = (await import("https:\/\/cdn.jsdelivr.net\/npm\/photoswipe@5.4.4\/dist\/photoswipe-lightbox.esm.min.js")).default;
+        const styleHref = "https:\/\/cdn.jsdelivr.net\/npm\/photoswipe@5.4.4\/dist\/photoswipe.css";
+
+        const styleTag = document.createElement('link');
+        styleTag.rel = 'stylesheet';
+        styleTag.href = styleHref;
+        document.head.appendChild(styleTag);
+
+        const lightbox = new PhotoSwipeLightbox({
+            gallerySelector: '.article-content',
+            childSelector: 'figure a.image-link',
+            pswpModule: () => import("https:\/\/cdn.jsdelivr.net\/npm\/photoswipe@5.4.4\/dist\/photoswipe.esm.min.js")
+        });
+        lightbox.init();
+    }
+</script></main></div><script type=text/javascript src=/ts/main.f856840516f7c2ad1769a8f5937e3d08d6cb386e2cd2dd025ae696e0ff207958.js defer></script></body></html>
